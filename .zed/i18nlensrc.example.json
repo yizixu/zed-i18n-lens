@@ -6,6 +6,11 @@
     "enabled": true,
     "maxLength": 24
   },
+  "detection": {
+    "functions": [],
+    "keyMatchReg": [],
+    "includeBuiltins": true
+  },
   "packages": [
     {
       "root": "apps/web",

@@ -13,7 +13,7 @@ import {
   getParamCodeActions,
   insertNestedJsonKey,
   getCompletions,
-  getCompletionPrefix,
+  getCompletionContext,
   keyAtPosition,
   parseTsLocaleModule,
   collectLocaleKeyTargets,
@@ -41,6 +41,7 @@ let watchedConfigPath;
 const watchedLocalePaths = new Set();
 let reloadTimer;
 let configMtimeMs;
+let lastLoggedConfigWarnings = '';
 let localeCacheByContext = new Map();
 // Whether the client can apply WorkspaceEdit.documentChanges / CreateFile.
 // Without documentChanges there is no versioned-edit support, so multi-file
@@ -61,7 +62,7 @@ connection.onInitialize((params) => {
     && editCaps.resourceOperations.includes(ResourceOperationKind.Create);
   loadConfig();
   watchConfigFile();
-  return { capabilities: { textDocumentSync: TextDocumentSyncKind.Incremental, hoverProvider: true, completionProvider: { triggerCharacters: ['.', '"', "'"] }, definitionProvider: true, referencesProvider: true, inlayHintProvider: true, codeActionProvider: true } };
+  return { capabilities: { textDocumentSync: TextDocumentSyncKind.Incremental, hoverProvider: true, completionProvider: { triggerCharacters: ['.', '"', "'", '`'] }, definitionProvider: true, referencesProvider: true, inlayHintProvider: true, codeActionProvider: true } };
 });
 
 connection.onInitialized(() => {
@@ -115,9 +116,9 @@ connection.onHover((params) => {
   if (isLocaleFileUri(params.textDocument.uri)) return null;
   const doc = documents.get(params.textDocument.uri);
   if (!doc) return null;
-  const item = keyAtPosition(doc.getText(), params.position);
-  if (!item) return null;
   const context = getProjectContext(params.textDocument.uri);
+  const item = keyAtPosition(doc.getText(), params.position, extractOptionsFor(context, doc));
+  if (!item) return null;
   const { locales } = loadLocalesForContext(context);
   return {
     contents: { kind: MarkupKind.Markdown, value: buildHoverMarkdown(item.key, locales) },
@@ -126,33 +127,30 @@ connection.onHover((params) => {
 });
 
 connection.onCompletion((params) => {
-  if (!isSourceFile(params.textDocument.uri) || isLocaleFileUri(params.textDocument.uri)) return [];
   const doc = documents.get(params.textDocument.uri);
-  if (!doc) return [];
-  const prefix = getCompletionPrefix(doc.getText(), params.position);
-  // undefined = caret is not inside an i18n call; '' = empty key prefix.
-  if (prefix === undefined) return [];
+  if (!doc || !isSourceDocument(doc) || isLocaleFileUri(doc.uri)) return [];
   const context = getProjectContext(params.textDocument.uri);
+  const ctx = getCompletionContext(doc.getText(), params.position, extractOptionsFor(context, doc));
+  if (!ctx) return [];
   const { locales } = loadLocalesForContext(context);
-  return getCompletions(prefix, locales, context.config.defaultLocale);
+  return getCompletions(ctx.prefix, locales, context.config.defaultLocale, ctx.replaceRange, ctx);
 });
 
 connection.languages.inlayHint.on((params) => {
-  if (!isSourceFile(params.textDocument.uri) || isLocaleFileUri(params.textDocument.uri)) return [];
   const doc = documents.get(params.textDocument.uri);
-  if (!doc) return [];
+  if (!doc || !isSourceDocument(doc) || isLocaleFileUri(doc.uri)) return [];
   const context = getProjectContext(params.textDocument.uri);
   const { locales } = loadLocalesForContext(context);
-  return getInlayHints(doc.getText(), params.range, locales, context.config.defaultLocale, context.config.inlayHints);
+  return getInlayHints(doc.getText(), params.range, locales, context.config.defaultLocale, context.config.inlayHints, extractOptionsFor(context, doc));
 });
 
 connection.onDefinition((params) => {
   if (isLocaleFileUri(params.textDocument.uri)) return null;
   const doc = documents.get(params.textDocument.uri);
   if (!doc) return null;
-  const item = keyAtPosition(doc.getText(), params.position);
-  if (!item) return null;
   const context = getProjectContext(params.textDocument.uri);
+  const item = keyAtPosition(doc.getText(), params.position, extractOptionsFor(context, doc));
+  if (!item) return null;
   const { locales, localeTexts } = loadLocalesForContext(context);
   const locations = collectLocaleKeyTargets(locales, item.key, localeTexts, context.config.defaultLocale)
     .map(({ filePath, range }) => ({ uri: pathToFileURL(filePath).toString(), range }));
@@ -178,9 +176,10 @@ connection.onReferences((params) => {
 connection.onCodeAction((params) => {
   const doc = documents.get(params.textDocument.uri);
   const diagnostics = params.context.diagnostics || [];
+  const context = getProjectContext(params.textDocument.uri);
   const actions = [];
-  if (clientSupportsDocumentChanges && doc && isSourceFile(params.textDocument.uri) && !isLocaleFileUri(params.textDocument.uri)) {
-    for (const action of getParamCodeActions(doc.getText(), diagnostics)) {
+  if (clientSupportsDocumentChanges && doc && isSourceDocument(doc) && !isLocaleFileUri(doc.uri)) {
+    for (const action of getParamCodeActions(doc.getText(), diagnostics, extractOptionsFor(context, doc))) {
       actions.push({
         title: action.title,
         kind: CodeActionKind.QuickFix,
@@ -189,12 +188,12 @@ connection.onCodeAction((params) => {
       });
     }
   }
-  actions.push(...getCreateKeyActions(diagnostics, getProjectContext(params.textDocument.uri)));
+  actions.push(...getCreateKeyActions(diagnostics, context));
   if (clientSupportsDocumentChanges && doc && !isLocaleFileUri(doc.uri)) {
     // A refactor failure must not discard existing quick fixes or its sibling action.
-    try { actions.push(...getExtractActions(doc, params, diagnostics)); }
+    try { actions.push(...getExtractActions(doc, params, diagnostics, context)); }
     catch (error) { connection.console.error(`Extract failed for ${doc.uri}: ${error.message}`); }
-    try { actions.push(...getInlineActions(doc, params)); }
+    try { actions.push(...getInlineActions(doc, params, context)); }
     catch (error) { connection.console.error(`Inline failed for ${doc.uri}: ${error.message}`); }
   }
   return actions;
@@ -237,21 +236,23 @@ function templateLanguageOf(doc) {
 
 // Parser dialect for Inline in non-template documents; the extension wins over languageId.
 function sourceLanguageOf(doc) {
+  if (isSvelteDocument(doc)) return undefined;
   if (/\.tsx$/i.test(doc.uri)) return 'typescriptreact';
   if (/\.[cm]?ts$/i.test(doc.uri)) return 'typescript';
   if (/\.[cm]?jsx?$/i.test(doc.uri)) return 'javascript';
   if (doc.languageId === 'typescriptreact' || doc.languageId === 'tsx') return 'typescriptreact';
-  return doc.languageId === 'typescript' ? 'typescript' : 'javascript';
+  if (doc.languageId === 'typescript') return 'typescript';
+  if (doc.languageId === 'javascript' || doc.languageId === 'javascriptreact' || doc.languageId === 'jsx') return 'javascript';
+  return undefined;
 }
 
-function getExtractActions(doc, params, diagnostics) {
+function getExtractActions(doc, params, diagnostics, context = getProjectContext(doc.uri)) {
   const language = templateLanguageOf(doc);
   if (!language) return [];
-  const context = getProjectContext(doc.uri);
   const { locales, localeTexts } = loadLocalesForContext(context);
   const locale = resolvePreferredLocale(locales, context.config.defaultLocale);
   if (!locale) return [];
-  return getExtractCodeActions(doc.getText(), language, fileURLToPath(doc.uri), params.range, diagnostics, locale.flat).flatMap((action) => {
+  return getExtractCodeActions(doc.getText(), language, fileURLToPath(doc.uri), params.range, diagnostics, locale.flat, extractOptionsFor(context, doc)).flatMap((action) => {
     const plan = planKeyInsertion(action.key, locale, locales, localeTexts, action.value);
     if (!plan || (plan.create && !clientSupportsCreateFile)) return [];
     const documentChanges = [];
@@ -262,10 +263,12 @@ function getExtractActions(doc, params, diagnostics) {
   });
 }
 
-function getInlineActions(doc, params) {
-  const { locales } = loadLocalesForContext(getProjectContext(doc.uri));
+function getInlineActions(doc, params, context = getProjectContext(doc.uri)) {
+  if (isSvelteDocument(doc)) return [];
   const language = templateLanguageOf(doc) || sourceLanguageOf(doc);
-  return getInlineCodeActions(doc.getText(), language, params.range, locales).map((action) => ({
+  if (!language) return [];
+  const { locales } = loadLocalesForContext(context);
+  return getInlineCodeActions(doc.getText(), language, params.range, locales, extractOptionsFor(context, doc)).map((action) => ({
     title: action.title,
     kind: CodeActionKind.RefactorInline,
     edit: { documentChanges: [TextDocumentEdit.create({ uri: doc.uri, version: doc.version }, [action.edit])] },
@@ -485,18 +488,24 @@ function loadConfigIfChanged() {
 function loadConfig() {
   const configPath = resolveConfigPath(workspaceRoot);
   const settingsConfig = zedSettingsConfig;
+  const warnings = [];
   configMtimeMs = fs.existsSync(configPath) ? fs.statSync(configPath).mtimeMs : 0;
   if (!configMtimeMs) {
-    config = normalizeI18nLensConfig(settingsConfig);
-    return;
+    config = normalizeI18nLensConfig(settingsConfig, warnings);
+  } else {
+    try {
+      const fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      config = normalizeI18nLensConfig(mergeI18nLensConfig(settingsConfig, fileConfig), warnings);
+    } catch (error) {
+      warnings.push('Failed to load ' + CONFIG_RELATIVE_PATH + ': ' + error.message);
+      config = normalizeI18nLensConfig(settingsConfig, warnings);
+    }
   }
-  try {
-    const fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    config = normalizeI18nLensConfig(mergeI18nLensConfig(settingsConfig, fileConfig));
-  } catch (error) {
-    connection.console.warn('Failed to load ' + CONFIG_RELATIVE_PATH + ': ' + error.message);
-    config = normalizeI18nLensConfig(settingsConfig);
+  const warningSignature = warnings.join('\n');
+  if (warningSignature && warningSignature !== lastLoggedConfigWarnings) {
+    for (const warning of warnings) connection.console.warn(warning);
   }
+  lastLoggedConfigWarnings = warningSignature;
 }
 
 function normalizeIncomingSettings(value) {
@@ -508,11 +517,12 @@ function validate(document) {
   const context = getProjectContext(document.uri);
   const { locales } = loadLocalesForContext(context);
   const templateLanguage = templateLanguageOf(document);
-  if ((isSourceFile(document.uri) || templateLanguage) && !isLocaleFileUri(document.uri)) {
+  if (isSourceDocument(document) && !isLocaleFileUri(document.uri)) {
     const text = document.getText();
+    const extractOptions = extractOptionsFor(context, document);
     const diagnostics = [
-      ...getDiagnostics(text, locales),
-      ...getRawTextDiagnostics(text, templateLanguage, context.config.rawTextDiagnostics),
+      ...getDiagnostics(text, locales, extractOptions),
+      ...getRawTextDiagnostics(text, templateLanguage, context.config.rawTextDiagnostics, false, extractOptions),
     ];
     connection.sendDiagnostics({ uri: document.uri, diagnostics });
     return;
@@ -523,7 +533,20 @@ function validate(document) {
   connection.sendDiagnostics({ uri: document.uri, diagnostics: getLocaleParamDiagnostics(locale, filePath, document.getText(), locales) });
 }
 
-function isSourceFile(uri) { return /\.(vue|tsx?|jsx?)$/i.test(uri); }
+function isSourceFile(uri) { return /\.(vue|svelte|html?|tsx?|jsx?)$/i.test(uri); }
+
+function isSourceDocument(doc, uri = doc?.uri) {
+  return isSourceFile(uri) || Boolean(doc && templateLanguageOf(doc));
+}
+
+function isSvelteDocument(uriOrDoc) {
+  if (typeof uriOrDoc === 'string') return /\.svelte$/i.test(uriOrDoc);
+  return /\.svelte$/i.test(uriOrDoc?.uri || '') || uriOrDoc?.languageId === 'svelte';
+}
+
+function extractOptionsFor(context, uriOrDoc) {
+  return { detection: context.config.detection, svelte: isSvelteDocument(uriOrDoc) };
+}
 
 const LOCALE_FILE_RE = /\.(json|[cm]?[tj]s)$/i;
 
@@ -562,7 +585,8 @@ const MAX_SCAN_FILES = 5000;
 // usage in source code or on a key inside a locale JSON/TS file.
 function resolveKeyAtPosition(uri, position, context) {
   const filePath = fileURLToPath(uri);
-  const text = documents.get(uri)?.getText() ?? readFileSafe(filePath);
+  const doc = documents.get(uri);
+  const text = doc?.getText() ?? readFileSafe(filePath);
   if (!text) return undefined;
   const { locales } = loadLocalesForContext(context);
   const locale = findLocaleForFile(locales, filePath);
@@ -570,7 +594,9 @@ function resolveKeyAtPosition(uri, position, context) {
   // en.ts / zh/index.ts must resolve to the flattened key, never to source
   // call sites (which would also spuriously match object literals).
   if (locale) return localeKeyAtPosition(locale, filePath, text, position);
-  if (isSourceFile(uri) && !isLocaleFileUri(uri)) return keyAtPosition(text, position)?.key;
+  if (isSourceDocument(doc, uri) && !isLocaleFileUri(uri)) {
+    return keyAtPosition(text, position, extractOptionsFor(context, doc || uri))?.key;
+  }
   return undefined;
 }
 
@@ -600,7 +626,7 @@ function collectCodeReferences(context, key) {
     if (scanned.has(resolved)) return;
     scanned.add(resolved);
     if (text === undefined) return;
-    for (const range of findCodeKeyRanges(text, key)) {
+    for (const range of findCodeKeyRanges(text, key, extractOptionsFor(context, filePath))) {
       locations.push({ uri: uri ?? pathToFileURL(filePath).toString(), range });
     }
   };
@@ -612,7 +638,7 @@ function collectCodeReferences(context, key) {
   for (const doc of documents.all()) {
     let filePath;
     try { filePath = fileURLToPath(doc.uri); } catch { continue; }
-    if (!isSourceFile(filePath)) continue;
+    if (!isSourceDocument(doc)) continue;
     const resolved = normalizeFsPathLocal(path.resolve(filePath));
     if (!isPathInsidePath(resolved, contextRoot)) continue;
     if (nestedRoots.some((root) => isPathInsidePath(resolved, root))) continue;

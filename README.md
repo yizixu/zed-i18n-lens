@@ -1,11 +1,11 @@
 # I18n Lens for Zed
 
-Zed extension plus Language Server for Vue, TypeScript, TSX, JavaScript and JSX. It shows the real translation text behind i18n keys while editing.
+Zed extension plus Language Server for Vue, Svelte, TypeScript, TSX, JavaScript and JSX. It shows the real translation text behind i18n keys while editing.
 
 ## Features
 
 - Inline translation display via LSP inlay hints
-- Detect `$t`/`t`/`tc`/`$tc`/`i18n.t` calls, `v-t="'key'"`, `v-t="{ path: 'key' }"`, `<i18n-t keypath="key">` (Vue I18n), `<Trans i18nKey="key">` (react-i18next), and `formatMessage({ id: "key" })` (react-intl)
+- Detect `$t`/`t`/`tc`/`$tc`/`i18n.t` calls, `v-t="'key'"`, `v-t="{ path: 'key' }"`, `<i18n-t keypath="key">` (Vue I18n), `<Trans i18nKey="key">` (react-i18next), `formatMessage({ id: "key" })` (react-intl), plus configurable custom function names (`detection.functions`) and custom regular expressions (`detection.keyMatchReg`)
 - Hover: show all locale values for a key
 - Diagnostics: report missing keys, missing locale entries, mismatched interpolation params, and (on locale files) keys whose params differ across languages
 - Optional raw-text diagnostics: flag likely untranslated Vue/HTML template text and selected user-facing attributes
@@ -20,7 +20,7 @@ Zed extension plus Language Server for Vue, TypeScript, TSX, JavaScript and JSX.
 
 Install **I18n Lens** from Zed's extension catalog. The extension downloads its companion language server package, [`i18n-lens-language-server`](https://www.npmjs.com/package/i18n-lens-language-server), into Zed's extension work directory at runtime.
 
-After installation, open a Vue, TypeScript, TSX, JavaScript, or JSX file in a project that contains locale files. If your locale files are not in one of the default directories, configure `localeDirs` as shown below.
+After installation, open a Vue, Svelte, TypeScript, TSX, JavaScript, or JSX file in a project that contains locale files. If your locale files are not in one of the default directories, configure `localeDirs` as shown below.
 
 ## Quick start
 
@@ -151,7 +151,7 @@ Extract also adds `"Home": { "save_changes": "Save changes" }` to the selected l
 
 Place the caret or a selection inside a static-key call such as `t('Home.save_changes')` and choose an **Inline** action for the desired locale. One action is offered per loaded locale that defines the key. It changes only the source and leaves the locale entry intact.
 
-Inline supports `t`, `$t`, `tc`, `$tc`, `i18n.t`, and `i18n.tc` calls with **only the key argument**, in Vue/HTML templates and JS/TS/JSX/TSX source. Passing any additional argument, even `{}`, suppresses the action. Other recognized forms such as `formatMessage`, `v-t`, or translation components are not supported by Inline.
+Inline supports `t`, `$t`, `tc`, `$tc`, `i18n.t`, `i18n.tc`, and configured `detection.functions` calls with **only the key argument**, in Vue/HTML templates and JS/TS/JSX/TSX source (not `.svelte`). Passing any additional argument, even `{}`, suppresses the action. Other recognized forms such as `formatMessage`, `v-t`, translation components, and `detection.keyMatchReg` matches are not supported by Inline.
 
 Calls are located with real parsers: Vue's template compiler (`@vue/compiler-dom`) for `.vue` and HTML documents, and Babel for JS/TS/JSX/TSX source and `<script>` blocks. Only a genuine call expression is rewritten:
 
@@ -244,7 +244,32 @@ Supported options:
 | `inlayHints.enabled` | boolean | `true` | Enables or disables inline translation hints from this language server. Hover, completion, definition, diagnostics, and quick fixes can still work when inline hints are disabled. |
 | `inlayHints.maxLength` | number | `24` | Maximum inline hint label length before truncation. Hover still shows the full text. |
 | `rawTextDiagnostics` | boolean | `false` | Opt-in warnings for likely untranslated Vue/HTML template text and selected attributes. No automatic extraction. |
-| `packages` | array | `[]` | Optional monorepo package contexts. Each item needs a workspace-relative `root` and can override `defaultLocale`, `localeDirs`, `inlayHints`, and `rawTextDiagnostics`. The language server picks the longest package root matching the currently edited file. |
+| `detection.functions` | string[] | `[]` | Extra translation function names or member chains (for example `["localize", "l", "i18n.get"]`). Supports single quotes, double quotes, and static backticks, with full completion, interpolation param checks, and Inline (in supported JS/TS/Vue/HTML files). |
+| `detection.keyMatchReg` | string[] | `[]` | Custom JavaScript regular expressions for matching non-standard key usages. The first matched capture group is extracted as the key, powering inlay hints, hover, missing-key diagnostics, create-key quick fixes, definition, and references. |
+| `detection.includeBuiltins` | boolean | `true` | Keeps built-in matchers (`t`, `$t`, `tc`, `i18n.t`, `formatMessage`, `v-t`, `keypath`, `i18nKey`) enabled alongside custom `detection` rules. Set `false` to use only custom rules. |
+| `packages` | array | `[]` | Optional monorepo package contexts. Each item needs a workspace-relative `root` and can override `defaultLocale`, `localeDirs`, `inlayHints`, `rawTextDiagnostics`, and `detection`. The language server picks the longest package root matching the currently edited file. |
+
+### Custom detection and Svelte support
+
+If your project uses custom translation wrappers (such as `localize`, `l`, `lt`) or custom syntax, configure `detection` in `.zed/i18nlensrc.json` or `lsp.i18n-lens.settings`:
+
+```json
+{
+  "detection": {
+    "functions": ["localize", "l", "lt"],
+    "keyMatchReg": [
+      "[^\\w\\d](?:sl|slt|slc)\\(['\"`]([\\w\\d\\. \\-\\[\\]]+?)['\"`]"
+    ],
+    "includeBuiltins": true
+  }
+}
+```
+
+- Prefer `detection.functions` for ordinary function or method calls. Balanced-parenthesis parsing also provides key completion, interpolation parameter diagnostics and quick fixes, and Inline actions (in Vue/HTML/JS/TS/JSX/TSX). Static keys support the single-character escapes `\'`, `\"`, `` \` ``, `\\`, and `\$`. For example, `l('Don\'t')` detects the key `Don't`.
+- Use `detection.keyMatchReg` for custom patterns. Each pattern must include at least one capture group. Alternation groups such as `` (?:'([^']+)'|"([^"]+)"|`([^`]+)`) `` support keys containing internal quotes. Invalid or capture-less patterns produce a warning in the language server log. The matcher ignores empty captures, comments, outer strings, and dynamic template literals containing `${...}`. Use `detection.functions` for completion, parameter diagnostics, and Inline.
+- The language server executes `detection.keyMatchReg` synchronously using native JavaScript `RegExp`. Use patterns from project configurations you trust and avoid constructs such as nested unbounded quantifiers that can cause catastrophic backtracking and delay language-server responses.
+- `.svelte` buffers are supported natively when Zed's Svelte extension is installed, including calls inside quoted attribute interpolations such as `title="{l('common.save')}"`. `rawTextDiagnostics`, `Extract`, and `Inline` remain limited to Vue/HTML (and JS/TS/JSX/TSX for Inline) and are not offered on `.svelte` files.
+- Keys containing spaces or square brackets (such as `"Save changes"` or `"items[0]"`) are matched as literal locale keys; the locale loader flattens nested JSON objects and does not index into JSON arrays.
 
 Invalid or missing config values fall back to defaults. If `.zed/i18nlensrc.json` contains invalid JSON, the language server logs a warning and continues with the Zed settings or default config.
 
@@ -306,7 +331,7 @@ For pnpm/turborepo and other monorepos, put `.zed/i18nlensrc.json` under the wor
 }
 ```
 
-When a document is opened, I18n Lens selects the package whose `root` is the longest path prefix of that document. `localeDirs` inside a package are resolved relative to that package root, so `apps/web/src/locales` and `packages/admin/src/i18n` are indexed independently. Package entries inherit root-level `defaultLocale`, `localeDirs`, `inlayHints`, and `rawTextDiagnostics` unless they override them.
+When a document is opened, I18n Lens selects the package whose `root` is the longest path prefix of that document. `localeDirs` inside a package are resolved relative to that package root, so `apps/web/src/locales` and `packages/admin/src/i18n` are indexed independently. Package entries inherit root-level `defaultLocale`, `localeDirs`, `inlayHints`, `rawTextDiagnostics`, and `detection` unless they override them.
 
 Find References excludes separately configured nested package roots and locale modules, so identical keys in independent packages are not mixed. The existing source scanner is bounded at approximately 5,000 files; its results are not a project-wide completeness guarantee for larger workspaces.
 

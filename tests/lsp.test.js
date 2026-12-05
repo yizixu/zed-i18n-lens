@@ -103,6 +103,7 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
   }
   function languageId(name) {
     if (name.endsWith('.vue')) return 'vue';
+    if (name.endsWith('.svelte')) return 'svelte';
     if (/\.html?$/i.test(name)) return 'html';
     return 'typescript';
   }
@@ -910,4 +911,258 @@ test('Extract refuses malformed locale text and recovers without changing any di
   assert.match((await s.sync('other.ts')).contents.value, /Recovered/);
   assert.equal(await fs.readFile(path.join(s.root, 'locales/en.json'), 'utf8'), '{}');
   assert.equal(await fs.readFile(path.join(s.root, 'Home.vue'), 'utf8'), source);
+});
+
+test('custom detection (functions + keyMatchReg) works end-to-end in Svelte and TS over stdio', async (t) => {
+  const issue9Regex = "[^\\w\\d](?:localize|l|lt|lu|lc|sl|slt|slu|slc)\\(['\"`]([[\\w\\d\\. \\-\\[\\]]*?)['\"`]";
+  const locale = JSON.stringify({
+    'Save changes': 'Save changes',
+    'items[0]': 'First item',
+    greeting: 'Hello {name}',
+  }, null, 2) + '\n';
+  const svelteSource = [
+    '<script lang="ts">',
+    '  const a = localize("Save changes");',
+    '  const b = lt(`items[0]`);',
+    '  const c = l("greeting");',
+    '  const d = sl("missing.key");',
+    '</script>',
+    '<button title="{l(\'Save changes\')}">{l(\'Save changes\')}</button>',
+    '<p>Hello untranslated world</p>',
+  ].join('\n');
+  const diskSvelte = '<p>{sl("Save changes")}</p>';
+  const s = await startServer(t, {
+    '.zed/i18nlensrc.json': JSON.stringify({
+      defaultLocale: 'en',
+      rawTextDiagnostics: true,
+      detection: {
+        functions: ['localize', 'l', 'lt'],
+        keyMatchReg: [issue9Regex],
+        includeBuiltins: false,
+      },
+    }),
+    'locales/en.json': locale,
+    'src/App.svelte': svelteSource,
+    'src/Other.svelte': diskSvelte,
+  });
+
+  await s.open('src/App.svelte', svelteSource);
+  const diags = s.diagnostics.get(s.uri('src/App.svelte')) || [];
+  assert.equal(diags.some((d) => d.code === 'raw-text'), false, 'raw-text diagnostics must not run on Svelte');
+  assert.ok(diags.some((d) => d.data?.key === 'missing.key' && d.severity === 1));
+  assert.ok(diags.some((d) => d.data?.key === 'greeting' && d.data?.missingParams?.includes('name')));
+
+  // Hover on backtick key + Svelte quoted attribute key
+  const backtickHover = await s.call('textDocument/hover', 'src/App.svelte', { position: { line: 2, character: 16 } });
+  assert.match(backtickHover.contents.value, /First item/);
+  const attrHover = await s.call('textDocument/hover', 'src/App.svelte', { position: { line: 6, character: 22 } });
+  assert.match(attrHover.contents.value, /Save changes/);
+
+  // Inlay hints include backtick hint AFTER closing backtick and quoted attribute hint
+  const hints = await s.call('textDocument/inlayHint', 'src/App.svelte', { range });
+  assert.deepEqual(hints.map((h) => h.label), ['Save changes', 'First item', 'Hello {name}', 'Save changes', 'Save changes']);
+  const backtickLine = svelteSource.split('\n')[2];
+  assert.deepEqual(hints[1].position, { line: 2, character: backtickLine.lastIndexOf('`') + 1 });
+
+  // Definition from Svelte attribute jumps to locales/en.json
+  const defs = await s.call('textDocument/definition', 'src/App.svelte', { position: { line: 6, character: 22 } });
+  assert.equal(defs.length, 1);
+  assert.equal(defs[0].uri, s.uri('locales/en.json'));
+
+  // Bidirectional Find References from locale JSON finds both open & disk .svelte files (including keyMatchReg usages)
+  const refs = await s.call('textDocument/references', 'locales/en.json', {
+    position: { line: 1, character: 6 },
+    context: { includeDeclaration: false },
+  });
+  assert.equal(refs.length, 4);
+  assert.deepEqual([...new Set(refs.map((r) => r.uri))].sort(), [s.uri('src/App.svelte'), s.uri('src/Other.svelte')].sort());
+
+  // Code actions: create missing key + add missing param work; Inline and Extract stay disabled on .svelte
+  const allActions = await s.actions('src/App.svelte');
+  assert.ok(allActions.some((a) => a.title.includes('Create i18n key "missing.key"')));
+  assert.ok(allActions.some((a) => a.title.includes('Add missing i18n params: name')));
+  assert.equal(allActions.some((a) => a.title.startsWith('Extract')), false);
+  const inlineCheck = await s.call('textDocument/codeAction', 'src/App.svelte', {
+    range: { start: { line: 6, character: 22 }, end: { line: 6, character: 22 } },
+    context: { diagnostics: [] },
+  });
+  assert.equal(inlineCheck.some((a) => a.title.startsWith('Inline')), false);
+
+  // Completion works inside Svelte quoted attribute interpolation and emits textEdit replacing prefix
+  const compSource = '<button title="{l(\'Save ch\')}"></button>';
+  await s.open('src/Comp.svelte', compSource);
+  const completions = await s.call('textDocument/completion', 'src/Comp.svelte', { position: { line: 0, character: 26 } });
+  assert.equal(completions.length, 1);
+  assert.equal(completions[0].label, 'Save changes');
+  assert.deepEqual(completions[0].textEdit, {
+    range: { start: { line: 0, character: 19 }, end: { line: 0, character: 26 } },
+    newText: 'Save changes',
+  });
+});
+
+test('invalid detection config warns cleanly and monorepo packages isolate detection rules', async (t) => {
+  const s = await startServer(t, {
+    '.zed/i18nlensrc.json': JSON.stringify({
+      defaultLocale: 'en',
+      detection: {
+        functions: ['bad name', 'localize'],
+        keyMatchReg: ['[invalid', "custom\\('([^']+)'\\)"],
+      },
+      packages: [
+        {
+          root: 'apps/svelte',
+          localeDirs: ['locales'],
+          detection: { functions: ['l'], keyMatchReg: [], includeBuiltins: false },
+        },
+      ],
+    }),
+    'locales/en.json': '{"root.key":"Root"}',
+    'apps/svelte/locales/en.json': '{"pkg.key":"Pkg"}',
+    'src/root.ts': "t('root.key'); localize('root.key'); custom('root.key');",
+    'apps/svelte/src/App.svelte': "<p>{t('pkg.key')} {l('pkg.key')} {custom('pkg.key')}</p>",
+  });
+
+  await s.open('src/root.ts', "t('root.key'); localize('root.key'); custom('root.key');");
+  await s.open('apps/svelte/src/App.svelte', "<p>{t('pkg.key')} {l('pkg.key')} {custom('pkg.key')}</p>");
+
+  assert.ok(s.logs.some((l) => l.type === 2 && l.message.includes('bad name')));
+  assert.ok(s.logs.some((l) => l.type === 2 && l.message.includes('[invalid')));
+
+  const rootHints = await s.call('textDocument/inlayHint', 'src/root.ts', { range });
+  assert.equal(rootHints.length, 3);
+
+  // In apps/svelte, includeBuiltins=false and keyMatchReg=[] so only l('pkg.key') matches.
+  const pkgHints = await s.call('textDocument/inlayHint', 'apps/svelte/src/App.svelte', { range });
+  assert.equal(pkgHints.length, 1);
+  assert.equal(pkgHints[0].label, 'Pkg');
+});
+
+test('detection settings update live via workspace/didChangeConfiguration', async (t) => {
+  const source = "l('hello')";
+  const s = await startServer(t, {
+    'locales/en.json': '{"hello":"Hello"}',
+    'src/app.ts': source,
+  });
+  await s.open('src/app.ts', source);
+  assert.deepEqual(await s.call('textDocument/inlayHint', 'src/app.ts', { range }), []);
+
+  const refreshed = s.nextDiagnostics('src/app.ts', () => true);
+  s.configure({ defaultLocale: 'en', detection: { functions: ['l'] } });
+  await refreshed;
+
+  const hints = await s.call('textDocument/inlayHint', 'src/app.ts', { range });
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].label, 'Hello');
+});
+
+test('HTML completion, inlay hints, parameter fixes and references work over stdio', async (t) => {
+  const name = 'src/page.html';
+  const localeFile = 'locales/en.json';
+  const source = "<script>const x = l('greet', { extra: 1 })</script>\n<p>{{ l('greet') }}</p>";
+  const locale = JSON.stringify({ greet: 'Hello', "Don't": 'Do not' });
+  const s = await startServer(t, {
+    [localeFile]: locale,
+    [name]: source,
+    'src/help.htm': "<p>{{ l('greet') }}</p>",
+    'dist/copied.html': source,
+  }, { detection: { functions: ['l'] } });
+  await s.ready;
+  await s.open(name, source);
+
+  const hints = await s.call('textDocument/inlayHint', name, { range });
+  assert.deepEqual(hints.map(({ label }) => label), ['Hello', 'Hello']);
+
+  const position = { line: 1, character: "<p>{{ l('gre".length };
+  const [item] = await s.call('textDocument/completion', name, { position });
+  assert.equal(item.label, 'greet');
+  assert.deepEqual(item.textEdit, {
+    range: { start: { line: 1, character: position.character - 3 }, end: { line: 1, character: position.character + 2 } },
+    newText: 'greet',
+  });
+
+  const remove = (await s.actions(name)).find((action) => action.title === 'Remove unused i18n params: extra');
+  assert.ok(remove);
+  assert.equal(applyText(source, documentEdits(remove)[0]), source.replace('{ extra: 1 }', '{}'));
+
+  const fromLocale = await s.call('textDocument/references', localeFile, {
+    position: { line: 0, character: 3 }, context: { includeDeclaration: false },
+  });
+  assert.deepEqual(fromLocale.map(({ uri }) => uri).sort(), [s.uri(name), s.uri(name), s.uri('src/help.htm')].sort());
+  const fromHtml = await s.call('textDocument/references', name, { position, context: { includeDeclaration: true } });
+  assert.equal(fromHtml.length, 4);
+  assert.ok(fromHtml.some(({ uri }) => uri === s.uri(localeFile)));
+
+  const fragment = 'src/unsaved-fragment';
+  const fragmentText = "<p>{{ l('Dont') }} {{ l('greet') }}</p>";
+  await s.open(fragment, fragmentText, 1, 'html');
+  const [escaped] = await s.call('textDocument/completion', fragment, {
+    position: { line: 0, character: "<p>{{ l('Don".length },
+  });
+  assert.equal(escaped.label, "Don't");
+  assert.equal(escaped.textEdit.newText, "Don\\'t");
+  const doc = TextDocument.create(s.uri(fragment), 'html', 1, fragmentText);
+  const completed = TextDocument.applyEdits(doc, [escaped.textEdit]);
+  assert.equal(completed, "<p>{{ l('Don\\'t') }} {{ l('greet') }}</p>");
+  await s.change(fragment, completed, 2);
+  assert.deepEqual((await s.call('textDocument/inlayHint', fragment, { range })).map(({ label }) => label), ['Do not', 'Hello']);
+});
+
+test('quoted template attribute completions preserve locale values over stdio', async (t) => {
+  const key = 'Say "hi"';
+  const s = await startServer(t, { 'locales/en.json': JSON.stringify({ [key]: 'Matched' }) }, {
+    detection: { functions: ['l'] },
+  });
+  await s.ready;
+  const cases = [
+    ['Quote.vue', `<template><p :title="l('Sayblah' /* keep */)"></p></template>`, 'Say &quot;hi&quot;'],
+    ['Quote.html', `<p :title="l('Sayblah' /* keep */)"></p>`, 'Say &quot;hi&quot;'],
+    ['Quote.svelte', `<button title="{l('Sayblah' /* keep */)}"></button>`, String.raw`Say \x22hi\x22`],
+  ];
+  for (const [name, source, escaped] of cases) {
+    await s.open(name, source);
+    const offset = source.indexOf('Sayblah');
+    const position = { line: 0, character: offset + 'Say'.length };
+    const [item] = await s.call('textDocument/completion', name, { position });
+    assert.equal(item.label, key);
+    assert.equal(item.textEdit.newText, escaped);
+    const doc = TextDocument.create(s.uri(name), '', 1, source);
+    const updated = TextDocument.applyEdits(doc, [item.textEdit]);
+    assert.equal(updated, source.replace('Sayblah', escaped));
+    await s.change(name, updated, 2);
+    assert.deepEqual((await s.call('textDocument/inlayHint', name, { range })).map(({ label }) => label), ['Matched']);
+  }
+});
+
+test('configuration warnings deduplicate across saves and reset after a valid configuration', async (t) => {
+  const configPath = '.zed/i18nlensrc.json';
+  const initial = JSON.stringify({ detection: { functions: ['bad first name'] } });
+  const rootFile = 'src/root.ts';
+  const source = "t('greet')";
+  const s = await startServer(t, { [configPath]: initial, [rootFile]: source });
+  await s.ready;
+  await s.open(rootFile, source);
+
+  const warnings = () => s.logs.filter(({ type }) => type === 2).map(({ message }) => message);
+  const save = async () => {
+    const published = s.nextDiagnostics(rootFile);
+    s.send({ method: 'textDocument/didSave', params: { textDocument: { uri: s.uri(rootFile) } } });
+    await published;
+  };
+  assert.equal(warnings().length, 1);
+  assert.match(warnings()[0], /bad first name/);
+  for (let i = 0; i < 3; i++) await save();
+  assert.equal(warnings().length, 1);
+
+  await fs.writeFile(path.join(s.root, configPath), JSON.stringify({ detection: { keyMatchReg: ['[new pattern'] } }));
+  await save();
+  assert.equal(warnings().length, 2);
+  assert.match(warnings()[1], /\[new pattern/);
+
+  await fs.writeFile(path.join(s.root, configPath), '{}');
+  await save();
+  assert.equal(warnings().length, 2);
+  await fs.writeFile(path.join(s.root, configPath), initial);
+  await save();
+  assert.equal(warnings().length, 3);
+  assert.equal(warnings()[2], warnings()[0]);
 });

@@ -515,6 +515,7 @@ test('normalizeI18nLensConfig returns defaults when config is empty', () => {
     localeDirs: ['src/locales', 'src/i18n', 'locales', 'i18n'],
     inlayHints: { enabled: true, maxLength: 24 },
     rawTextDiagnostics: false,
+    detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
     packages: [],
   });
 });
@@ -528,6 +529,7 @@ test('mergeI18nLensConfig combines Zed settings with project config', () => {
     defaultLocale: 'en-US',
     localeDirs: ['src/i18n'],
     inlayHints: { enabled: false, maxLength: 32 },
+    detection: {},
     packages: undefined,
   });
 });
@@ -542,6 +544,7 @@ test('normalizeI18nLensConfig accepts project overrides', () => {
     localeDirs: ['app/lang'],
     inlayHints: { enabled: false, maxLength: 12 },
     rawTextDiagnostics: false,
+    detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
     packages: [],
   });
 });
@@ -556,6 +559,7 @@ test('normalizeI18nLensConfig ignores invalid values safely', () => {
     localeDirs: ['src/locales', 'src/i18n', 'locales', 'i18n'],
     inlayHints: { enabled: true, maxLength: 24 },
     rawTextDiagnostics: false,
+    detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
     packages: [],
   });
 });
@@ -615,9 +619,10 @@ test('normalizeI18nLensConfig accepts monorepo package overrides and inherits de
     localeDirs: ['shared/locales'],
     inlayHints: { enabled: true, maxLength: 18 },
     rawTextDiagnostics: false,
+    detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
     packages: [
-      { root: 'apps/web', defaultLocale: 'zh-CN', localeDirs: ['src/locales'], inlayHints: { enabled: true, maxLength: 18 }, rawTextDiagnostics: false },
-      { root: 'packages/admin', defaultLocale: 'en-US', localeDirs: ['shared/locales'], inlayHints: { enabled: false, maxLength: 18 }, rawTextDiagnostics: false },
+      { root: 'apps/web', defaultLocale: 'zh-CN', localeDirs: ['src/locales'], inlayHints: { enabled: true, maxLength: 18 }, rawTextDiagnostics: false, detection: { functions: [], keyMatchReg: [], includeBuiltins: true } },
+      { root: 'packages/admin', defaultLocale: 'en-US', localeDirs: ['shared/locales'], inlayHints: { enabled: false, maxLength: 18 }, rawTextDiagnostics: false, detection: { functions: [], keyMatchReg: [], includeBuiltins: true } },
     ],
   });
 });

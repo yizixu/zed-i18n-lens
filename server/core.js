@@ -8,10 +8,23 @@ export const DEFAULT_CONFIG = Object.freeze({
   localeDirs: Object.freeze(['src/locales', 'src/i18n', 'locales', 'i18n']),
   inlayHints: Object.freeze({ enabled: true, maxLength: 24 }),
   rawTextDiagnostics: false,
+  detection: Object.freeze({
+    functions: Object.freeze([]),
+    keyMatchReg: Object.freeze([]),
+    includeBuiltins: true,
+  }),
   packages: Object.freeze([]),
 });
 
 export const CONFIG_RELATIVE_PATH = '.zed/i18nlensrc.json';
+
+const VALID_FUNCTION_NAME_RE = /^[$A-Za-z_][$\w]*(?:\.[$A-Za-z_][$\w]*)*$/;
+const MAX_CUSTOM_FUNCTIONS = 64;
+const MAX_KEY_MATCH_REG = 20;
+const MAX_CUSTOM_REGEX_MATCHES = 10000;
+const MAX_CUSTOM_REGEX_FILE_SIZE = 1024 * 1024;
+const MAX_COMPILED_REGEX_CACHE = 256;
+const compiledRegexCache = new Map();
 
 const TRANSLATABLE_ATTRIBUTES = new Set(['title', 'alt', 'placeholder', 'label', 'aria-label']);
 const RAW_TEXT_SKIPPED_TAGS = new Set(['script', 'style', 'code', 'pre', 'i18n', 'i18n-t', 'i18nt', 'trans']);
@@ -88,7 +101,7 @@ export function isLikelyUserFacingText(value, loose = false) {
  * UTF-16, matching LSP positions. Mask Vue expressions before HTML parsing so
  * comparisons and string literals inside {{ ... }} cannot become markup.
  */
-export function getRawTextDiagnostics(text, language, enabled = false, loose = false) {
+export function getRawTextDiagnostics(text, language, enabled = false, loose = false, options = {}) {
   if (!enabled || !['vue', 'html'].includes(language)) return [];
   const parserOptions = { withStartIndices: true, withEndIndices: true, recognizeSelfClosing: true };
   // An unmatched "{{" in a comment, script, style or custom SFC block must
@@ -112,11 +125,11 @@ export function getRawTextDiagnostics(text, language, enabled = false, loose = f
   }).join('') + text.slice(previous);
   const document = parseDocument(masked, parserOptions);
   const diagnostics = [];
-  const calls = extractI18nKeys(text);
+  const calls = extractI18nKeys(text, options);
   function report(raw, start, value = raw) {
     const leading = raw.length - raw.trimStart().length;
     const trailing = raw.trimEnd().length;
-    if (calls.some((c) => c.call && c.call.start <= start + leading && start + trailing <= c.call.end)) return;
+    if (isSpanCoveredByExtractedKey(calls, start + leading, start + trailing)) return;
     if (!isLikelyUserFacingText(value, loose)) return;
     diagnostics.push({
       range: makeRange(text, start + leading, start + trailing),
@@ -189,11 +202,11 @@ export function resolveConfigPath(workspaceRoot) {
   return joinFsPath(normalizeFsPath(workspaceRoot), CONFIG_RELATIVE_PATH);
 }
 
-export function normalizeI18nLensConfig(raw = {}) {
-  const base = normalizeProjectConfig(raw, DEFAULT_CONFIG);
+export function normalizeI18nLensConfig(raw = {}, warnings) {
+  const base = normalizeProjectConfig(raw, DEFAULT_CONFIG, warnings);
   const packages = Array.isArray(raw.packages)
     ? raw.packages
-      .map((pkg) => normalizePackageConfig(pkg, base))
+      .map((pkg) => normalizePackageConfig(pkg, base, warnings))
       .filter(Boolean)
     : [];
 
@@ -205,14 +218,18 @@ export function mergeI18nLensConfig(base = {}, override = {}) {
     ...base,
     ...override,
     inlayHints: {
-      ...((base && typeof base.inlayHints === 'object') ? base.inlayHints : {}),
-      ...((override && typeof override.inlayHints === 'object') ? override.inlayHints : {}),
+      ...((base && typeof base.inlayHints === 'object' && !Array.isArray(base.inlayHints)) ? base.inlayHints : {}),
+      ...((override && typeof override.inlayHints === 'object' && !Array.isArray(override.inlayHints)) ? override.inlayHints : {}),
+    },
+    detection: {
+      ...((base && typeof base.detection === 'object' && !Array.isArray(base.detection)) ? base.detection : {}),
+      ...((override && typeof override.detection === 'object' && !Array.isArray(override.detection)) ? override.detection : {}),
     },
     packages: Array.isArray(override?.packages) ? override.packages : base?.packages,
   };
 }
 
-function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG) {
+function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG, warnings) {
   const defaultLocale = typeof raw.defaultLocale === 'string' && raw.defaultLocale.trim()
     ? raw.defaultLocale.trim()
     : defaults.defaultLocale;
@@ -222,27 +239,120 @@ function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG) {
     : [];
 
   const defaultInlayHints = defaults.inlayHints || DEFAULT_CONFIG.inlayHints;
-  const rawInlayHints = raw.inlayHints && typeof raw.inlayHints === 'object' ? raw.inlayHints : {};
+  const rawInlayHints = raw.inlayHints && typeof raw.inlayHints === 'object' && !Array.isArray(raw.inlayHints) ? raw.inlayHints : {};
   const enabled = typeof rawInlayHints.enabled === 'boolean' ? rawInlayHints.enabled : defaultInlayHints.enabled;
   const maxLength = Number.isInteger(rawInlayHints.maxLength) && rawInlayHints.maxLength > 0
     ? rawInlayHints.maxLength
     : defaultInlayHints.maxLength;
+
+  const detection = normalizeDetectionConfig(raw.detection, defaults.detection || DEFAULT_CONFIG.detection, warnings);
 
   return {
     defaultLocale,
     localeDirs: localeDirs.length > 0 ? localeDirs : [...defaults.localeDirs],
     inlayHints: { enabled, maxLength },
     rawTextDiagnostics: typeof raw.rawTextDiagnostics === 'boolean' ? raw.rawTextDiagnostics : defaults.rawTextDiagnostics,
+    detection,
   };
 }
 
-function normalizePackageConfig(raw, inherited) {
+function normalizeDetectionConfig(raw, defaults = DEFAULT_CONFIG.detection, warnings) {
+  const warn = (message) => { if (Array.isArray(warnings)) warnings.push(message); };
+  const rawObj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+
+  let functions;
+  if (Array.isArray(rawObj.functions)) {
+    const seen = new Set();
+    functions = [];
+    for (const entry of rawObj.functions) {
+      if (typeof entry !== 'string' || !VALID_FUNCTION_NAME_RE.test(entry.trim())) {
+        warn(`Ignoring invalid detection.functions entry: ${JSON.stringify(entry)}`);
+        continue;
+      }
+      const name = entry.trim();
+      if (seen.has(name)) continue;
+      if (functions.length >= MAX_CUSTOM_FUNCTIONS) {
+        warn(`detection.functions exceeds maximum of ${MAX_CUSTOM_FUNCTIONS} entries; ignoring extra entries.`);
+        break;
+      }
+      seen.add(name);
+      functions.push(name);
+    }
+  } else {
+    functions = [...(defaults.functions || [])];
+  }
+
+  let keyMatchReg;
+  if (Array.isArray(rawObj.keyMatchReg)) {
+    const seen = new Set();
+    keyMatchReg = [];
+    for (const entry of rawObj.keyMatchReg) {
+      if (typeof entry !== 'string' || !entry) {
+        warn(`Ignoring invalid detection.keyMatchReg entry: ${JSON.stringify(entry)}`);
+        continue;
+      }
+      if (seen.has(entry)) continue;
+      if (keyMatchReg.length >= MAX_KEY_MATCH_REG) {
+        warn(`detection.keyMatchReg exceeds maximum of ${MAX_KEY_MATCH_REG} patterns; ignoring extra patterns.`);
+        break;
+      }
+      const compiled = compileCustomRegex(entry, warn);
+      if (!compiled) continue;
+      seen.add(entry);
+      keyMatchReg.push(entry);
+    }
+  } else {
+    keyMatchReg = [...(defaults.keyMatchReg || [])];
+  }
+
+  const includeBuiltins = typeof rawObj.includeBuiltins === 'boolean'
+    ? rawObj.includeBuiltins
+    : (defaults.includeBuiltins ?? true);
+
+  return { functions, keyMatchReg, includeBuiltins };
+}
+
+function compileCustomRegex(pattern, warn) {
+  if (typeof pattern !== 'string' || !pattern) return null;
+  if (compiledRegexCache.has(pattern)) {
+    const cached = compiledRegexCache.get(pattern);
+    if (!cached?.re && warn) {
+      warn(cached?.warning || `Ignoring invalid detection.keyMatchReg pattern ${JSON.stringify(pattern)}`);
+    }
+    return cached?.re || null;
+  }
+  let entry = { re: null, warning: '' };
+  try {
+    // Use 'gd' without 'u'/'v' so existing i18n-ally regexes (e.g. `[[...]` or `\"` inside `[...]`) compile cleanly.
+    const compiled = new RegExp(pattern, 'gd');
+    const groupCount = (new RegExp(`(?:${pattern})|`).exec('')?.length || 1) - 1;
+    if (groupCount < 1) {
+      entry.warning = `Ignoring detection.keyMatchReg pattern ${JSON.stringify(pattern)} without a capture group; wrap the key in (...).`;
+      if (warn) warn(entry.warning);
+    } else {
+      entry = { re: compiled, warning: '' };
+    }
+  } catch (error) {
+    entry.warning = `Ignoring invalid detection.keyMatchReg pattern ${JSON.stringify(pattern)}: ${error.message}`;
+    if (warn) warn(entry.warning);
+  }
+  if (compiledRegexCache.size >= MAX_COMPILED_REGEX_CACHE) compiledRegexCache.clear();
+  compiledRegexCache.set(pattern, entry);
+  return entry.re;
+}
+
+function resolveDetection(detection) {
+  if (!detection || typeof detection !== 'object') return DEFAULT_CONFIG.detection;
+  return normalizeDetectionConfig(detection, DEFAULT_CONFIG.detection);
+}
+
+function normalizePackageConfig(raw, inherited, warnings) {
   if (!raw || typeof raw !== 'object') return undefined;
   const root = typeof raw.root === 'string' && raw.root.trim()
     ? normalizeRelativePath(raw.root.trim())
     : undefined;
   if (!root) return undefined;
-  return { root, ...normalizeProjectConfig(raw, inherited) };
+  return { root, ...normalizeProjectConfig(raw, inherited, warnings) };
 }
 
 function normalizeRelativePath(value) {
@@ -301,51 +411,254 @@ export function getValueByKey(obj, key) {
   return key.split('.').reduce((acc, part) => (acc && Object.prototype.hasOwnProperty.call(acc, part) ? acc[part] : undefined), obj);
 }
 
-function offsetToPosition(text, offset) {
-  const before = text.slice(0, offset);
-  const lines = before.split('\n');
-  return { line: lines.length - 1, character: lines[lines.length - 1].length };
+let lineCache0;
+let lineCache1;
+
+function getLineStarts(text) {
+  if (lineCache0?.text === text) return lineCache0.starts;
+  if (lineCache1?.text === text) return lineCache1.starts;
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  lineCache1 = lineCache0;
+  lineCache0 = { text, starts };
+  return starts;
+}
+
+export function offsetToPosition(text, offset = text.length) {
+  const end = Math.trunc(offset) || 0;
+  // Match String.slice(0, offset), including negative offsets from the end.
+  const clamped = end < 0 ? Math.max(0, text.length + end) : Math.min(text.length, end);
+  const starts = getLineStarts(text);
+  let lo = 0;
+  let hi = starts.length;
+  while (lo + 1 < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (starts[mid] <= clamped) lo = mid;
+    else hi = mid;
+  }
+  return { line: lo, character: clamped - starts[lo] };
+}
+
+const IDENT_CHAR_BEFORE_RE = /[\p{ID_Continue}$]$/u;
+
+function hasIdentifierCharBefore(text, index) {
+  return index > 0 && IDENT_CHAR_BEFORE_RE.test(text.slice(Math.max(0, index - 2), index));
 }
 
 function makeRange(text, start, end) {
   return { start: offsetToPosition(text, start), end: offsetToPosition(text, end) };
 }
-// Lexical mask over mixed Vue/TS/JSX text: returns opaque ranges (comments,
-// plain strings, template-literal raw text, HTML comments, ordinary attribute
-// values) plus interiors of plain HTML/JSX attributes. Those interiors look
-// like `title="$t('…')"` but are static text, not real calls — extractI18nKeys
-// skips them unless includeStaticAttrCalls (Inline only). Vue directive
-// attribute values (`:x="…"`, `v-x="…"`, `@x="…"`, `#x="…"`) and `${…}`
-// interpolations stay transparent. Best-effort lexing only — no AST.
-function computeOpaqueRanges(text) {
+
+const SVELTE_OPEN_TAG_RE = /<([A-Za-z][\w:.-]*)(?=[\s/>]|$)/y;
+const SVELTE_CLOSE_TAG_RE = /<\/[A-Za-z][\w:.-]*\s*>/y;
+const SVELTE_DOCTYPE_RE = /<!DOCTYPE[^>]*>/iy;
+const SVELTE_SCRIPT_END_RE = /<\/script\s*>/y;
+const SVELTE_STYLE_END_RE = /<\/style\s*>/y;
+const SVELTE_BLOCK_PREFIX_RE = /(?:(?:#(?:if|each|await|key|snippet)|:(?:else(?:\s+if)?|then|catch)|@(?:html|const|render|debug))\b|\/[A-Za-z][\w-]*(?=\s*\}))/y;
+const JS_IDENTIFIER_RE = /[\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*/uy;
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'typeof', 'void', 'delete', 'yield', 'await',
+  'in', 'of', 'instanceof', 'new', 'else', 'do',
+]);
+const CONTROL_FLOW_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+function matchAt(re, text, offset) {
+  re.lastIndex = offset;
+  return re.exec(text);
+}
+
+function scanSvelteStyleBlock(text, start) {
+  let quote;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = undefined;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (text.startsWith('/*', i)) {
+      const close = text.indexOf('*/', i + 2);
+      if (close < 0) break;
+      i = close + 1;
+    } else if (ch === '<' && matchAt(SVELTE_STYLE_END_RE, text, i)) {
+      return SVELTE_STYLE_END_RE.lastIndex;
+    }
+  }
+  return text.length;
+}
+
+function scanRegexLiteral(text, start, isSvelteScript, inTagHeader) {
+  if (text[start - 1] === '<') return;
+  if (!isSvelteScript && inTagHeader && text[start + 1] === '>') return;
+  const lineBreak = /[\r\n\u2028\u2029]/;
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (lineBreak.test(ch)) return;
+    if (ch === '\\') {
+      if (lineBreak.test(text[++i])) return;
+    } else if (ch === '[') {
+      inClass = true;
+    } else if (ch === ']') {
+      inClass = false;
+    } else if (!inClass) {
+      if (isSvelteScript && ch === '<' && matchAt(SVELTE_SCRIPT_END_RE, text, i)) return;
+      if (ch === '/') {
+        let end = i + 1;
+        while (end < text.length && /[A-Za-z]/.test(text[end])) end++;
+        return end;
+      }
+    }
+  }
+}
+
+// Lexical mask over mixed Vue/Svelte/TS/JSX text: returns opaque ranges
+// (comments, plain strings, template-literal raw text, HTML comments, ordinary
+// attribute values) plus interiors of plain HTML/JSX attributes. Those
+// interiors look like `title="$t('…')"` but are static text, not real calls —
+// extractI18nKeys skips them unless includeStaticAttrCalls (Inline only). Vue
+// directive attribute values (`:x="…"`, `v-x="…"`, `@x="…"`, `#x="…"`),
+// `${…}` interpolations, and (when `svelte` is true) `{…}` interpolations
+// inside quoted HTML attributes stay transparent. Best-effort lexing only.
+function computeOpaqueRanges(text, { svelte = false } = {}) {
   const ranges = [];
   const attrValues = [];
-  const stack = [{ type: 'code' }];
+  const attrExpressions = [];
+  const stack = [svelte ? { type: 'svelteMarkup' } : { type: 'code', depth: 0, canStartRegex: true }];
   const top = () => stack[stack.length - 1];
+  function pushAttrExpression(type, quote, start) {
+    const attr = { start, end: text.length, quote };
+    attrExpressions.push(attr);
+    stack.push({ type, attr, depth: 0, canStartRegex: true });
+  }
+  const angleRe = /[<>]/g;
+  let nextAngle = svelte ? null : angleRe.exec(text);
+  let lastAngle = -1;
+  function flushMarkupText(frame, end) {
+    if (frame.textStart !== undefined) {
+      ranges.push({ start: frame.textStart, end, kind: 'text' });
+      frame.textStart = undefined;
+    }
+  }
   let i = 0;
   while (i < text.length) {
     const f = top();
     const ch = text[i];
+    if (f.type === 'svelteMarkup') {
+      if (ch === '{') {
+        flushMarkupText(f, i);
+        stack.push({ type: 'svelteExpr', depth: 0, canStartRegex: true });
+        i += 1 + (matchAt(SVELTE_BLOCK_PREFIX_RE, text, i + 1)?.[0].length ?? 0);
+        continue;
+      }
+      if (ch === '<') {
+        if (text.startsWith('<!--', i)) {
+          flushMarkupText(f, i);
+          stack.push({ type: 'htmlComment', start: i });
+          i += 4;
+          continue;
+        }
+        const doctype = matchAt(SVELTE_DOCTYPE_RE, text, i);
+        const close = doctype ?? matchAt(SVELTE_CLOSE_TAG_RE, text, i);
+        if (close) {
+          flushMarkupText(f, i);
+          if (doctype) ranges.push({ start: i, end: i + close[0].length, kind: 'comment' });
+          i += close[0].length;
+          continue;
+        }
+        const open = matchAt(SVELTE_OPEN_TAG_RE, text, i);
+        if (open) {
+          flushMarkupText(f, i);
+          stack.push({
+            type: 'svelteTag', tagName: open[1], start: i,
+            rangeCount: ranges.length, attrCount: attrValues.length,
+          });
+          i += open[0].length;
+          continue;
+        }
+      }
+      f.textStart ??= i;
+      i++;
+      continue;
+    }
+    if (f.type === 'svelteTag') {
+      const selfClosing = ch === '/' && text[i + 1] === '>';
+      if (selfClosing || ch === '>') {
+        stack.pop();
+        i += selfClosing ? 2 : 1;
+        if (!selfClosing && f.tagName === 'script') {
+          stack.push({ type: 'svelteScript', canStartRegex: true });
+        } else if (!selfClosing && f.tagName === 'style') {
+          i = scanSvelteStyleBlock(text, i);
+          ranges.length = f.rangeCount;
+          attrValues.length = f.attrCount;
+          ranges.push({ start: f.start, end: i, kind: 'comment' });
+        }
+      } else if (/\s/.test(ch)) {
+        f.unquoted = false;
+        i++;
+      } else if (ch === '{') {
+        f.unquoted ||= f.afterEq;
+        f.afterEq = false;
+        stack.push({ type: 'svelteExpr', depth: 0, canStartRegex: true });
+        i++;
+      } else if (f.afterEq && (ch === '"' || ch === "'")) {
+        f.afterEq = false;
+        const noInterpolate = f.tagName === 'script' || f.tagName === 'style';
+        stack.push({ type: 'string', quote: ch, start: i, attrValue: true, noInterpolate });
+        i++;
+      } else if (f.afterEq || f.unquoted) {
+        f.afterEq = false;
+        f.unquoted = true;
+        const start = i++;
+        while (i < text.length && !/[{}\s>]/.test(text[i]) && !text.startsWith('/>', i)) i++;
+        ranges.push({ start, end: i, kind: 'attr' });
+      } else {
+        f.afterEq = ch === '=';
+        i++;
+      }
+      continue;
+    }
     if (f.type === 'lineComment') {
-      if (ch === '\n') { ranges.push({ start: f.start, end: i }); stack.pop(); }
+      if (ch === '\n') { ranges.push({ start: f.start, end: i, kind: 'comment' }); stack.pop(); }
       i++;
       continue;
     }
     if (f.type === 'blockComment') {
-      if (ch === '*' && text[i + 1] === '/') { ranges.push({ start: f.start, end: i + 2 }); stack.pop(); i += 2; continue; }
+      if (ch === '*' && text[i + 1] === '/') { ranges.push({ start: f.start, end: i + 2, kind: 'comment' }); stack.pop(); i += 2; continue; }
       i++;
       continue;
     }
     if (f.type === 'htmlComment') {
-      if (ch === '-' && text[i + 1] === '-' && text[i + 2] === '>') { ranges.push({ start: f.start, end: i + 3 }); stack.pop(); i += 3; continue; }
+      if (ch === '-' && text[i + 1] === '-' && text[i + 2] === '>') { ranges.push({ start: f.start, end: i + 3, kind: 'comment' }); stack.pop(); i += 3; continue; }
       i++;
       continue;
     }
     if (f.type === 'string') {
-      if (ch === '\\') { i += 2; continue; }
+      if (svelte && f.attrValue && !f.noInterpolate && ch === '{') {
+        if (i > f.start) ranges.push({ start: f.start, end: i, kind: f.resumed ? 'attrTail' : 'attr' });
+        stack.pop();
+        pushAttrExpression('svelteAttrExpr', f.quote, i + 1);
+        i++;
+        continue;
+      }
+      if (!f.attrValue && ch === '\\') {
+        i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (!f.attrValue && (ch === '\r' || ch === '\n')) {
+        ranges.push({ start: f.start, end: i, kind: 'string', unclosed: true });
+        stack.pop();
+        i++;
+        continue;
+      }
+      if (f.attrValue && !svelte && ch === '\\') { i += 2; continue; }
       if (ch === f.quote) {
-        ranges.push({ start: f.start, end: i + 1 });
-        if (f.attrValue) attrValues.push({ start: f.start + 1, end: i });
+        const kind = f.attrValue ? (f.resumed ? 'attrTail' : 'attr') : 'string';
+        ranges.push({ start: f.start, end: i + 1, kind });
+        if (f.attrValue && !f.resumed) attrValues.push({ start: f.start + 1, end: i });
         stack.pop();
       }
       i++;
@@ -353,11 +666,11 @@ function computeOpaqueRanges(text) {
     }
     if (f.type === 'template') {
       if (ch === '\\') { i += 2; continue; }
-      if (ch === '`') { ranges.push({ start: f.start, end: i + 1 }); stack.pop(); i++; continue; }
+      if (ch === '`') { ranges.push({ start: f.start, end: i + 1, kind: f.dynamic ? 'dynamicTemplate' : 'template' }); stack.pop(); i++; continue; }
       if (ch === '$' && text[i + 1] === '{') {
-        ranges.push({ start: f.start, end: i });
+        ranges.push({ start: f.start, end: i, kind: 'dynamicTemplate' });
         stack.pop();
-        stack.push({ type: 'templateExpr', depth: 0 });
+        stack.push({ type: 'templateExpr', depth: 0, canStartRegex: true });
         i += 2;
         continue;
       }
@@ -365,41 +678,152 @@ function computeOpaqueRanges(text) {
       continue;
     }
 
-    // code-like frames: code, templateExpr, attrExpr
-    if (f.type === 'attrExpr' && f.depth === 0 && ch === f.quote) { stack.pop(); i++; continue; }
-    if (ch === '{') {
-      if (f.type === 'templateExpr' || f.type === 'attrExpr') f.depth++;
+    if (f.type === 'attrExpr' && f.depth === 0 && ch === f.attr.quote) {
+      f.attr.end = i;
+      stack.pop();
       i++;
       continue;
     }
-    if (ch === '}') {
-      if (f.type === 'templateExpr') {
-        if (f.depth === 0) { stack.pop(); stack.push({ type: 'template', start: i + 1 }); }
-        else f.depth--;
-      } else if (f.type === 'attrExpr' && f.depth > 0) f.depth--;
-      i++;
+    if (f.type === 'svelteScript' && ch === '<' && matchAt(SVELTE_SCRIPT_END_RE, text, i)) {
+      stack.pop();
+      i = SVELTE_SCRIPT_END_RE.lastIndex;
       continue;
     }
     if (ch === '/' && text[i + 1] === '/') { stack.push({ type: 'lineComment', start: i }); i += 2; continue; }
     if (ch === '/' && text[i + 1] === '*') { stack.push({ type: 'blockComment', start: i }); i += 2; continue; }
     if (ch === '<' && text[i + 1] === '!' && text[i + 2] === '-' && text[i + 3] === '-') { stack.push({ type: 'htmlComment', start: i }); i += 4; continue; }
-    if (ch === '"' || ch === "'") {
-      if (f.type === 'code' && isAttrExprQuote(text, i)) stack.push({ type: 'attrExpr', quote: ch, depth: 0 });
-      else stack.push({ type: 'string', quote: ch, start: i, attrValue: f.type === 'code' && isPlainAttrQuote(text, i) });
+    if (/\s/.test(ch)) { i++; continue; }
+
+    const previousToken = f.lastToken;
+    f.lastToken = ch;
+    const parens = f.parens?.length ?? 0;
+    const tagHeader = f.openTags?.at(-1);
+    const inTagHeader = tagHeader !== undefined && tagHeader.depth === f.depth && tagHeader.parens === parens;
+
+    if (ch === '<' && (f.type === 'code' || f.type === 'templateExpr')) {
+      if (!inTagHeader) {
+        if (text[i - 1] !== '<' && /^[\p{ID_Start}$_]/u.test(text.slice(i + 1, i + 3))) {
+          (f.openTags ??= []).push({ depth: f.depth, parens, angles: 1 });
+        }
+      } else if (text[i - 1] !== '<' && text[i + 1] !== '<' && text[i + 1] !== '=') {
+        tagHeader.angles++;
+      } else {
+        f.openTags.pop();
+      }
+    } else if (inTagHeader) {
+      if (ch === '>' && text[i - 1] !== '=') {
+        if (--tagHeader.angles === 0) f.openTags.pop();
+      } else if (
+        ch === ';' || ch === '}' || ch === ')'
+        || ((ch === '&' || ch === '|' || ch === '?') && text[i + 1] === ch)
+        || (tagHeader.angles === 1 && (
+          /[,?&|+*^!~%]/.test(ch)
+          || (ch === '=' && text[i + 1] === '=')
+          || (ch === ':' && !/[\w$[-]/.test(text[i + 1] || ''))
+          || (ch === '-' && (!/[\w$]/.test(text[i - 1] || '') || !/[\w$]/.test(text[i + 1] || '')))
+        ))
+      ) {
+        f.openTags.pop();
+      }
+    }
+
+    if (ch === '/' && f.canStartRegex) {
+      const end = scanRegexLiteral(text, i, f.type === 'svelteScript', inTagHeader && REGEX_PRECEDING_KEYWORDS.has(previousToken));
+      if (end !== undefined) {
+        ranges.push({ start: i, end, kind: 'comment' });
+        f.canStartRegex = false;
+        i = end;
+        continue;
+      }
+    }
+
+    if (ch === '(') {
+      (f.parens ??= []).push(CONTROL_FLOW_KEYWORDS.has(previousToken));
+      f.canStartRegex = true;
       i++;
       continue;
     }
-    if (ch === '`') { stack.push({ type: 'template', start: i }); i++; continue; }
+    if (ch === ')') {
+      f.canStartRegex = f.parens?.pop() === true;
+      while (f.openTags?.length && f.openTags.at(-1).depth === f.depth && f.openTags.at(-1).parens > (f.parens?.length ?? 0)) f.openTags.pop();
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      if (f.depth !== undefined) f.depth++;
+      f.canStartRegex = true;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (f.type === 'templateExpr') {
+        if (f.depth === 0) { stack.pop(); stack.push({ type: 'template', start: i + 1, dynamic: true }); }
+        else f.depth--;
+      } else if (f.type === 'svelteAttrExpr') {
+        if (f.depth === 0) {
+          f.attr.end = i;
+          stack.pop();
+          stack.push({ type: 'string', quote: f.attr.quote, start: i + 1, attrValue: true, resumed: true });
+        } else f.depth--;
+      } else if (f.type === 'svelteExpr' && f.depth === 0) {
+        stack.pop();
+      } else if (f.depth > 0) f.depth--;
+      while (f.openTags?.length && f.openTags.at(-1).depth > f.depth) f.openTags.pop();
+      f.canStartRegex = false;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      f.canStartRegex = false;
+      if (!svelte && f.type === 'code' && isAttrExprQuote(text, i)) {
+        pushAttrExpression('attrExpr', ch, i + 1);
+      } else {
+        while (nextAngle && nextAngle.index < i) {
+          lastAngle = nextAngle.index;
+          nextAngle = angleRe.exec(text);
+        }
+        const attrValue = f.type === 'code' && isPlainAttrQuote(text, i, lastAngle);
+        stack.push({ type: 'string', quote: ch, start: i, attrValue });
+      }
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      f.canStartRegex = false;
+      stack.push({ type: 'template', start: i, dynamic: false });
+      i++;
+      continue;
+    }
+    const identifier = matchAt(JS_IDENTIFIER_RE, text, i);
+    if (identifier) {
+      const word = identifier[0];
+      if (previousToken !== '.') f.lastToken = word;
+      f.canStartRegex = previousToken !== '.' && REGEX_PRECEDING_KEYWORDS.has(word);
+      i += identifier[0].length;
+      continue;
+    }
+    if ((ch === '+' || ch === '-') && text[i + 1] === ch) {
+      f.canStartRegex = false;
+      i += 2;
+      continue;
+    }
+    f.canStartRegex = ch === '>'
+      ? text[i - 1] === '='
+      : (ch !== '.' && ch !== ']' && !/[0-9]/.test(ch));
     i++;
   }
+  if (svelte) flushMarkupText(stack[0], text.length);
   while (stack.length > 1) {
     const f = stack.pop();
-    if (f.start === undefined) continue;
-    ranges.push({ start: f.start, end: text.length });
-    if (f.attrValue) attrValues.push({ start: f.start + 1, end: text.length });
+    if (f.start === undefined || f.type === 'svelteTag') continue;
+    const kind = f.type === 'string'
+      ? (f.attrValue ? (f.resumed ? 'attrTail' : 'attr') : 'string')
+      : (f.type === 'template' ? (f.dynamic ? 'dynamicTemplate' : 'template') : 'comment');
+    ranges.push({ start: f.start, end: text.length, kind, unclosed: f.type === 'string' || f.type === 'template' });
+    if (f.attrValue && !f.resumed) attrValues.push({ start: f.start + 1, end: text.length });
   }
   ranges.sort((a, b) => a.start - b.start || a.end - b.end);
-  return { ranges, attrValues };
+  return { ranges, attrValues, attrExpressions };
 }
 
 // A quote is a Vue directive attribute opener when preceded by `name=` where
@@ -409,18 +833,20 @@ function isAttrExprQuote(text, quoteOffset) {
   return /(?:^|[\s<"'`])(?:[:@#][\w.:[\]-]*|[\w-]+:[\w.:[\]-]*|v-[\w.:[\]-]*)\s*=\s*$/.test(before);
 }
 
+function isAttrValueOpener(text, quoteOffset) {
+  const before = text.slice(Math.max(0, quoteOffset - 80), quoteOffset);
+  return /(?:^|[\s"'`/}])[\w.:[\]-]+\s*=\s*$/.test(before);
+}
+
 // Plain HTML/JSX attributes (`title="…"`, `alt='…'`) stay opaque as strings so
 // apostrophes in values cannot swallow later code. Lookalike t() text inside
 // them is not a real call (see extractI18nKeys includeStaticAttrCalls).
-function isPlainAttrQuote(text, quoteOffset) {
-  const before = text.slice(0, quoteOffset);
-  const lastLt = before.lastIndexOf('<');
-  const lastGt = before.lastIndexOf('>');
-  if (lastLt < 0 || lastLt < lastGt || !/^[A-Za-z]/.test(before.slice(lastLt + 1))) return false;
-  return /(?:^|[\s"'`/])[\w.:[\]-]+\s*=\s*$/.test(before.slice(-80));
+function isPlainAttrQuote(text, quoteOffset, lastAngle) {
+  if (text[lastAngle] !== '<' || !/^[A-Za-z]$/.test(text[lastAngle + 1])) return false;
+  return isAttrValueOpener(text, quoteOffset);
 }
 
-function isOpaque(ranges, offset) {
+function findOpaqueRange(ranges, offset) {
   let lo = 0;
   let hi = ranges.length - 1;
   while (lo <= hi) {
@@ -428,66 +854,209 @@ function isOpaque(ranges, offset) {
     const r = ranges[mid];
     if (offset < r.start) hi = mid - 1;
     else if (offset >= r.end) lo = mid + 1;
+    else return r;
+  }
+  return undefined;
+}
+
+function isOpaque(ranges, offset) {
+  return Boolean(findOpaqueRange(ranges, offset));
+}
+
+function overlapsOpaqueRange(ranges, start, end) {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const r = ranges[mid];
+    if (end <= r.start) hi = mid - 1;
+    else if (start >= r.end) lo = mid + 1;
     else return true;
   }
   return false;
 }
 
-
-export function extractI18nKeys(text, { includeStaticAttrCalls = false } = {}) {
-  const found = [];
-  const { ranges: opaque, attrValues } = computeOpaqueRanges(text);
-  collectFunctionCallKeys(text, found, opaque, includeStaticAttrCalls ? attrValues : []);
-  collectFormatMessageKeys(text, found, opaque);
-  const patterns = [
-    // <i18n-t keypath="key"> (Vue I18n) and <Trans i18nKey="key"> (react-i18next)
-    /\b(?:keypath|i18nKey)\s*=\s*(['"])([A-Za-z0-9_.:-]+)\1/g,
-    /\bv-t\s*=\s*"'([A-Za-z0-9_.:-]+)'"/g,
-    /\bv-t\s*=\s*'"([A-Za-z0-9_.:-]+)"'/g,
-    /\bv-t\s*=\s*"\s*\{\s*path\s*:\s*(['"])([A-Za-z0-9_.:-]+)\1/g,
-  ];
-  for (const re of patterns) {
-    let match;
-    while ((match = re.exec(text))) {
-      const before = text[match.index - 1];
-      // Literal attribute only — bound directives (`:keypath`, `@`, `#`, `.prop`)
-      // hold expressions handled by the call scanner, not a literal key.
-      if (before !== undefined && /[\w:@#.-]/.test(before)) continue;
-      if (isOpaque(opaque, match.index)) continue;
-      const key = match[2] || match[1];
-      const keyOffsetInMatch = match[0].lastIndexOf(key);
-      const start = match.index + keyOffsetInMatch;
-      const end = start + key.length;
-      found.push({ key, range: makeRange(text, start, end), startOffset: start, endOffset: end });
+function isCustomMatchAllowed(text, opaque, matchStart, keyStart, keyEnd) {
+  const range = findOpaqueRange(opaque, keyStart);
+  if (!range) return !overlapsOpaqueRange(opaque, keyStart, keyEnd);
+  if (range.kind === 'comment' || range.kind === 'text' || range.kind === 'dynamicTemplate' || range.kind === 'attrTail') return false;
+  // Key must stay within a single static string/template/attr segment.
+  if (keyEnd > range.end) return false;
+  if (range.start > matchStart) {
+    const opener = text[range.start];
+    if (opener !== "'" && opener !== '"' && opener !== '`') return false;
+    for (let pos = matchStart; pos < range.start; pos++) {
+      if (!isOpaque(opaque, pos) && /[\w$:=.([\]]/.test(text[pos])) return true;
     }
+    return false;
   }
-  found.sort((a, b) => a.startOffset - b.startOffset);
-  return found;
+  // Lookbehind patterns whose match begins inside the literal or at its quote: accept only
+  // when the key is the exact inner content of that literal, not nested inside
+  // an outer string like `"l('fake')"`.
+  return matchStart >= range.start && range.start === keyStart - 1 && range.end === keyEnd + 1;
 }
 
-function collectFunctionCallKeys(text, found, opaque, attrValues = []) {
-  // t/$t/tc/$tc/i18n.t/i18n.tc(...) — function calls, incl. Vue I18n plural tc
-  const re = /(?:\x24tc?|\btc?|\bi18n\.tc?)\s*\(/g;
+export function extractI18nKeys(text, { includeStaticAttrCalls = false, detection, svelte = false } = {}) {
+  const found = [];
+  const resolved = resolveDetection(detection);
+  const { ranges: opaque, attrValues, attrExpressions } = computeOpaqueRanges(text, { svelte });
+  const context = { opaque, attrExpressions, svelte, staticAttrs: includeStaticAttrCalls ? attrValues : [] };
+
+  if (resolved.includeBuiltins) {
+    collectFunctionCallKeys(text, found, context, /(?:\x24tc?|\btc?|\bi18n\.tc?)\s*\(/g);
+    collectFormatMessageKeys(text, found, opaque);
+    const patterns = [
+      // <i18n-t keypath="key"> (Vue I18n) and <Trans i18nKey="key"> (react-i18next)
+      /\b(?:keypath|i18nKey)\s*=\s*(['"])([A-Za-z0-9_.:-]+)\1/g,
+      /\bv-t\s*=\s*"'([A-Za-z0-9_.:-]+)'"/g,
+      /\bv-t\s*=\s*'"([A-Za-z0-9_.:-]+)"'/g,
+      /\bv-t\s*=\s*"\s*\{\s*path\s*:\s*(['"])([A-Za-z0-9_.:-]+)\1/g,
+    ];
+    for (const re of patterns) {
+      let match;
+      while ((match = re.exec(text))) {
+        const before = text[match.index - 1];
+        // Literal attribute only — bound directives (`:keypath`, `@`, `#`, `.prop`)
+        // hold expressions handled by the call scanner, not a literal key.
+        if (before !== undefined && /[\w:@#.-]/.test(before)) continue;
+        if (isOpaque(opaque, match.index)) continue;
+        const key = match[2] || match[1];
+        const keyOffsetInMatch = match[0].lastIndexOf(key);
+        const start = match.index + keyOffsetInMatch;
+        const end = start + key.length;
+        found.push({ key, range: makeRange(text, start, end), startOffset: start, endOffset: end });
+      }
+    }
+  }
+
+  if (resolved.functions.length > 0) {
+    const escaped = [...resolved.functions].sort((a, b) => b.length - a.length).map(escapeRegExp);
+    collectFunctionCallKeys(text, found, context, new RegExp(`(?:${escaped.join('|')})\\s*\\(`, 'g'), true);
+  }
+
+  if (resolved.keyMatchReg.length > 0) {
+    collectCustomRegexKeys(text, found, opaque, resolved.keyMatchReg);
+  }
+
+  const bySpan = new Map();
+  for (const item of found) {
+    const spanKey = item.startOffset + ':' + item.endOffset;
+    const existing = bySpan.get(spanKey);
+    if (!existing || preferExtractedItem(existing, item)) bySpan.set(spanKey, item);
+  }
+  return [...bySpan.values()].sort((a, b) => a.startOffset - b.startOffset || a.endOffset - b.endOffset);
+}
+
+function preferExtractedItem(existing, candidate) {
+  return candidate.call && (!existing.call
+    || candidate.call.end - candidate.call.start > existing.call.end - existing.call.start);
+}
+
+function isSpanCoveredByExtractedKey(items, start, end) {
+  return items.some((item) => item.call
+    ? item.call.start <= start && end <= item.call.end
+    : item.startOffset <= start && end <= item.endOffset);
+}
+
+function collectFunctionCallKeys(text, found, { opaque, staticAttrs, attrExpressions, svelte }, re, allowGeneralLiteral = false) {
+  let interpolations;
   let match;
   while ((match = re.exec(text))) {
     const parenOffset = re.lastIndex - 1;
-    if (/[\w$]/.test(text[match.index - 1] || '')) continue;
-    const inAttr = attrValues.some((r) => match.index >= r.start && match.index < r.end);
+    if (hasIdentifierCharBefore(text, match.index)) continue;
+    const inAttr = staticAttrs.some((r) => match.index >= r.start && match.index < r.end);
     if (!inAttr && isOpaque(opaque, match.index)) continue;
     const callText = readParens(text, parenOffset);
     if (!callText) continue;
-    // First arg must be exactly one string literal — dynamic keys like
-    // `t('prefix.' + name)` are skipped, never half-matched.
-    const keyMatch = callText.match(/^\(\s*(['"])([A-Za-z0-9_.:-]+)\1(?=\s*[,)])/);
-    if (!keyMatch) continue;
-    const key = keyMatch[2];
-    const start = parenOffset + keyMatch[0].indexOf(key);
-    const end = start + key.length;
+    const argsStart = parenOffset + 1;
     const args = splitArgsWithOffsets(callText.slice(1, -1));
-    const paramsEdit = getParamsEdit(args.slice(1), parenOffset + 1, parenOffset + callText.length - 1);
-    const paramsObject = extractParamsObject(args.slice(1), parenOffset + 1);
-    found.push({ key, range: makeRange(text, start, end), startOffset: start, endOffset: end, providedParams: collectParamNames(args.slice(1)), paramsEdit, paramsObject,
-      call: { start: match.index, end: parenOffset + callText.length, argCount: args.length, quote: keyMatch[1] } });
+    const firstArg = args[0];
+    if (!firstArg) continue;
+    const attr = findOpaqueRange(attrExpressions, match.index);
+    const arg = attr && !svelte ? decodeHTMLAttribute(firstArg.text) : firstArg.text;
+    let keyArg = readStaticKeyArg(arg, allowGeneralLiteral, attr && svelte);
+    if (!keyArg && allowGeneralLiteral && !svelte && /^['"].*\\/.test(arg)) {
+      // Extract can emit JavaScript escapes to protect Vue interpolation delimiters.
+      if (attr || findOpaqueRange(interpolations ??= templateInterpolations(text, opaque), match.index)) {
+        try {
+          const literal = parseExpression(arg);
+          if (literal.type === 'StringLiteral' && literal.value && literal.end === arg.length) {
+            keyArg = { key: literal.value, quote: arg[0] };
+          }
+        } catch {
+          // The document can contain an incomplete literal while typing.
+        }
+      }
+    }
+    if (!keyArg) continue;
+    const { key, quote } = keyArg;
+    const start = argsStart + firstArg.start + 1;
+    const end = argsStart + firstArg.end - 1;
+    const params = args.slice(1);
+    const paramsEdit = getParamsEdit(params, argsStart, args.at(-1).end);
+    const paramsObject = extractParamsObject(params, argsStart);
+    found.push({ key, range: makeRange(text, start, end), startOffset: start, endOffset: end, providedParams: collectParamNames(params), paramsEdit, paramsObject,
+      call: { start: match.index, end: parenOffset + callText.length, argCount: args.length, quote } });
+  }
+}
+
+const KEY_ESCAPE_RE = /\\['"`\\$]/g;
+const SVELTE_ATTR_KEY_ESCAPE_RE = /\\(?:['"`\\$]|x(?:22|26|27|3[cCeE]))/g;
+
+function unescapeStaticKey(raw, svelteAttr) {
+  return raw.replace(svelteAttr ? SVELTE_ATTR_KEY_ESCAPE_RE : KEY_ESCAPE_RE, (escaped) => escaped.length === 2
+    ? escaped[1]
+    : String.fromCharCode(Number.parseInt(escaped.slice(2), 16)));
+}
+
+function readStaticKeyArg(arg, allowGeneralLiteral, svelteAttr) {
+  if (!allowGeneralLiteral) {
+    const match = arg.match(/^(['"])([A-Za-z0-9_.:-]+)\1$/);
+    if (!match) return undefined;
+    return { key: match[2], quote: match[1] };
+  }
+  const quote = arg[0];
+  if (quote !== "'" && quote !== '"' && quote !== '`') return undefined;
+  const raw = arg.slice(1, -1);
+  if (!raw || arg.at(-1) !== quote) return undefined;
+  const escapes = svelteAttr ? SVELTE_ATTR_KEY_ESCAPE_RE : KEY_ESCAPE_RE;
+  const unescaped = raw.replace(escapes, ' ');
+  if (unescaped.includes(quote) || /[\\\r\n]/.test(unescaped)) return undefined;
+  // Keep escaped characters in place while checking for interpolation starts.
+  if (quote === '`' && unescaped.includes('${')) return undefined;
+  return { key: unescapeStaticKey(raw, svelteAttr), quote };
+}
+
+function collectCustomRegexKeys(text, found, opaque, patterns) {
+  if (text.length > MAX_CUSTOM_REGEX_FILE_SIZE) return;
+  for (const pattern of patterns) {
+    const re = compileCustomRegex(pattern);
+    if (!re) continue;
+    re.lastIndex = 0;
+    try {
+      let match;
+      let steps = 0;
+      while (steps++ < MAX_CUSTOM_REGEX_MATCHES && (match = re.exec(text))) {
+        if (match[0].length === 0) {
+          re.lastIndex = match.index + (text.codePointAt(match.index) > 0xffff ? 2 : 1);
+        }
+        let key;
+        let start;
+        let end;
+        for (let i = 1; i < match.length; i++) {
+          if (match[i] !== undefined && match.indices?.[i]) {
+            key = match[i];
+            [start, end] = match.indices[i];
+            break;
+          }
+        }
+        if (!key || start >= end) continue;
+        if (!isCustomMatchAllowed(text, opaque, match.index, start, end)) continue;
+        found.push({ key, range: makeRange(text, start, end), startOffset: start, endOffset: end });
+      }
+    } finally {
+      re.lastIndex = 0;
+    }
   }
 }
 
@@ -495,7 +1064,7 @@ function collectFormatMessageKeys(text, found, opaque) {
   const re = /\bformatMessage\s*\(/g;
   let match;
   while ((match = re.exec(text))) {
-    if (/[\w$]/.test(text[match.index - 1] || '')) continue;
+    if (hasIdentifierCharBefore(text, match.index)) continue;
     if (isOpaque(opaque, match.index)) continue;
     const parenOffset = re.lastIndex - 1;
     const callText = readParens(text, parenOffset);
@@ -507,7 +1076,7 @@ function collectFormatMessageKeys(text, found, opaque) {
     const key = keyMatch[2];
     const start = parenOffset + 1 + args[0].start + keyMatch.index + keyMatch[0].lastIndexOf(key);
     const end = start + key.length;
-    const paramsEdit = getParamsEdit(args.slice(1), parenOffset + 1, parenOffset + callText.length - 1);
+    const paramsEdit = getParamsEdit(args.slice(1), parenOffset + 1, args.at(-1).end);
     const paramsObject = extractParamsObject(args.slice(1), parenOffset + 1);
     found.push({ key, range: makeRange(text, start, end), startOffset: start, endOffset: end, providedParams: collectParamNames(args.slice(1)), paramsEdit, paramsObject });
   }
@@ -550,63 +1119,71 @@ function readParens(text, start) {
 }
 
 function splitArgs(text) {
-  const args = [];
-  let start = 0, depth = 0, quote = '', escaped = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === quote) quote = '';
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
-    if (ch === '{' || ch === '[' || ch === '(') depth++;
-    else if (ch === '}' || ch === ']' || ch === ')') depth--;
-    else if (ch === ',' && depth === 0) { args.push(text.slice(start, i).trim()); start = i + 1; }
-  }
-  const last = text.slice(start).trim();
-  if (last) args.push(last);
-  return args;
+  return splitArgsWithOffsets(text).map((arg) => arg.text);
 }
 
 function splitArgsWithOffsets(text) {
   const args = [];
-  let start = 0, depth = 0, quote = '', escaped = false;
+  let start;
+  let end;
+  let rawStart = 0;
+  let depth = 0;
+  let quote = '';
+  let escaped = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
+      end = i + 1;
       if (escaped) escaped = false;
       else if (ch === '\\') escaped = true;
       else if (ch === quote) quote = '';
       continue;
     }
+    if (/\s/.test(ch)) continue;
+    if (ch === '/' && text[i + 1] === '/') {
+      const newline = text.indexOf('\n', i + 2);
+      if (newline < 0) break;
+      i = newline;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      if (close < 0) break;
+      i = close + 1;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      args.push(trimArg(text, start ?? i, end ?? i, rawStart, i));
+      start = end = undefined;
+      rawStart = i + 1;
+      continue;
+    }
+    start ??= i;
+    end = i + 1;
     if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
     if (ch === '{' || ch === '[' || ch === '(') depth++;
     else if (ch === '}' || ch === ']' || ch === ')') depth--;
-    else if (ch === ',' && depth === 0) { args.push(trimArg(text, start, i)); start = i + 1; }
   }
-  const last = trimArg(text, start, text.length);
-  if (last.text) args.push(last);
+  if (start !== undefined) args.push(trimArg(text, start, end, rawStart, text.length));
   return args;
 }
 
-function trimArg(text, start, end) {
-  while (start < end && /\s/.test(text[start])) start++;
-  while (end > start && /\s/.test(text[end - 1])) end--;
-  return { text: text.slice(start, end), start, end };
+function trimArg(text, start, end, rawStart, rawEnd) {
+  // The scanner omits trivia from the semantic span. Keep the raw span for edits.
+  return { text: text.slice(start, end), start, end, rawStart, rawEnd };
 }
 
-function getParamsEdit(args, argsStartOffset, closingParenOffset) {
+function getParamsEdit(args, argsStartOffset, lastArgEnd) {
   const objectArg = args.find((arg) => arg.text.startsWith('{') && arg.text.lastIndexOf('}') > 0);
   if (objectArg) {
     const closeBrace = objectArg.text.lastIndexOf('}');
-    let insertAt = closeBrace;
-    while (insertAt > 1 && /\s/.test(objectArg.text[insertAt - 1])) insertAt--;
-    const body = objectArg.text.slice(1, insertAt);
-    return { insertOffset: argsStartOffset + objectArg.start + insertAt, prefix: body.trim() ? ', ' : ' ' };
+    const lastProp = splitArgsWithOffsets(objectArg.text.slice(1, closeBrace)).at(-1);
+    return {
+      insertOffset: argsStartOffset + objectArg.start + 1 + (lastProp?.end ?? 0),
+      prefix: lastProp ? ', ' : ' ',
+    };
   }
-  return { insertOffset: closingParenOffset, prefix: ', { ', suffix: ' }' };
+  return { insertOffset: argsStartOffset + lastArgEnd, prefix: ', { ', suffix: ' }' };
 }
 
 function collectParamNames(args) {
@@ -637,24 +1214,28 @@ function extractParamsObject(args, argsStartOffset) {
   if (!objectArg) return undefined;
   const start = argsStartOffset + objectArg.start;
   const body = objectArg.text.slice(1, objectArg.text.lastIndexOf('}'));
-  const props = splitArgsWithOffsets(body).map((part) => ({ name: paramNameOf(part.text), text: part.text }));
+  const props = splitArgsWithOffsets(body).map((part) => {
+    const trailingTrivia = body.slice(part.end, part.rawEnd);
+    const end = trailingTrivia.trim() ? part.rawEnd : part.end;
+    return { name: paramNameOf(part.text), text: body.slice(part.rawStart, end).trimStart() };
+  });
   return { start, end: start + objectArg.text.length, props };
 }
 
-export function keyAtPosition(text, position) {
+export function keyAtPosition(text, position, options = {}) {
   const offset = positionToOffset(text, position);
-  return extractI18nKeys(text).find((item) => item.startOffset <= offset && offset <= item.endOffset);
+  return extractI18nKeys(text, options).find((item) => item.startOffset <= offset && offset <= item.endOffset);
 }
 
 // Reverse of Go to Definition: every range in `text` (source code) that uses `key`.
-export function findCodeKeyRanges(text, key) {
-  return extractI18nKeys(text).filter((item) => item.key === key).map((item) => item.range);
+export function findCodeKeyRanges(text, key, options = {}) {
+  return extractI18nKeys(text, options).filter((item) => item.key === key).map((item) => item.range);
 }
 
 export function positionToOffset(text, position) {
-  const lines = text.split('\n');
-  let offset = 0;
-  for (let i = 0; i < position.line; i++) offset += (lines[i] || '').length + 1;
+  const starts = getLineStarts(text);
+  const line = Math.max(0, Math.ceil(position.line) || 0);
+  const offset = starts[line] ?? text.length + 1 + line - starts.length;
   return offset + position.character;
 }
 
@@ -698,9 +1279,10 @@ function fileStem(filePath) {
 }
 
 export function buildHoverMarkdown(key, locales) {
+  const heading = '**' + formatCodeSpan(key) + '**';
   const names = Object.keys(locales).sort();
-  if (names.length === 0) return '**' + key + '**\n\nNo locale JSON files found.';
-  const lines = ['**' + key + '**', '', '| Locale | Text |', '|---|---|'];
+  if (names.length === 0) return heading + '\n\nNo locale JSON files found.';
+  const lines = [heading, '', '| Locale | Text |', '|---|---|'];
   for (const name of names) {
     const value = locales[name].flat[key];
     lines.push('| ' + escapeMd(name) + ' | ' + escapeMd(value ?? 'Missing') + ' |');
@@ -708,15 +1290,26 @@ export function buildHoverMarkdown(key, locales) {
   return lines.join('\n');
 }
 
+function formatCodeSpan(value) {
+  const singleLine = String(value).replace(/[\r\n]+/g, ' ');
+  let longest = 0;
+  for (const run of singleLine.match(/`+/g) || []) {
+    if (run.length > longest) longest = run.length;
+  }
+  const fence = '`'.repeat(longest + 1);
+  const needsPadding = singleLine.startsWith('`') || singleLine.endsWith('`') || (singleLine.startsWith(' ') && singleLine.endsWith(' ') && /\S/.test(singleLine));
+  return needsPadding ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
+}
+
 function escapeMd(value) {
   return String(value).replace(/\|/g, '\\|').replace(/\n/g, '<br>');
 }
 
-export function getDiagnostics(text, locales) {
+export function getDiagnostics(text, locales, options = {}) {
   const localeEntries = Object.entries(locales);
   if (localeEntries.length === 0) return [];
 
-  return extractI18nKeys(text).flatMap((item) => {
+  return extractI18nKeys(text, options).flatMap((item) => {
     const missingLocales = localeEntries
       .filter(([, locale]) => !Object.prototype.hasOwnProperty.call(locale.flat, item.key))
       .map(([name]) => name)
@@ -819,8 +1412,8 @@ function formatPerLocaleParams(perLocale) {
     .join('; ');
 }
 
-export function getParamCodeActions(text, diagnostics = []) {
-  const items = extractI18nKeys(text);
+export function getParamCodeActions(text, diagnostics = [], options = {}) {
+  const items = extractI18nKeys(text, options);
   return diagnostics.flatMap((diagnostic) => {
     const item = items.find((candidate) => candidate.key === diagnostic.data?.key && sameRange(candidate.range, diagnostic.range));
 
@@ -888,38 +1481,60 @@ function attributeLiteralContext(text, contentStart, contentEnd) {
  * (nearest ancestor keys > file keys > file stem); always a new key (identical
  * text elsewhere is not reused; it may need a different translation).
  */
-export function getExtractCodeActions(text, language, filePath, range, diagnostics = [], defaultFlat = {}) {
+export function getExtractCodeActions(text, language, filePath, range, diagnostics = [], defaultFlat = {}, options = {}) {
+  if (!['vue', 'html'].includes(language)) return [];
+  const { includeBuiltins, functions } = resolveDetection(options.detection);
+  if (!includeBuiltins && !functions.length) return [];
   let targets = diagnostics.filter((d) => d.code === 'raw-text');
   const start = range ? positionToOffset(text, range.start) : 0;
   const end = range ? positionToOffset(text, range.end) : 0;
   if (!targets.length && range) {
     // Selection: every loose candidate inside it. Cursor: the candidate under it.
-    targets = getRawTextDiagnostics(text, language, true, true).filter((d) => {
+    targets = getRawTextDiagnostics(text, language, true, true, options).filter((d) => {
       const s = positionToOffset(text, d.range.start);
       const e = positionToOffset(text, d.range.end);
       return end > start ? s >= start && e <= end : s <= start && start <= e;
     });
   }
-  const calls = extractI18nKeys(text, { includeStaticAttrCalls: true });
+  const calls = extractI18nKeys(text, { ...options, includeStaticAttrCalls: true });
   return targets.flatMap((diagnostic) => {
     const s = positionToOffset(text, diagnostic.range.start);
     const e = positionToOffset(text, diagnostic.range.end);
-    if (calls.some((c) => c.call && c.call.start <= s && e <= c.call.end)) return [];
+    if (isSpanCoveredByExtractedKey(calls, s, e)) return [];
     const value = text.slice(s, e).replace(/\s+/g, ' ');
     // v1: no entities or interpolation-like content; their decoded value is ambiguous.
     if (!value || /[&<>{}]/.test(value)) return [];
-    const { prefix, source: keySource } = deriveKeyPrefix(text, language, filePath, s, e, defaultFlat);
-    const key = uniqueKey(prefix + '.' + slugify(value), defaultFlat);
+    let { prefix, source: keySource } = deriveKeyPrefix(text, language, filePath, s, e, defaultFlat, options);
+    const slug = slugify(value);
+    let key = uniqueKey(prefix + '.' + slug, defaultFlat);
     if (!key) return [];
-    const attr = attributeLiteralContext(text, s, e);
-    let edit;
-    if (attr) {
-      edit = { range: makeRange(text, attr.attrStart, attr.attrEnd), newText: `:${attr.name}="$t('${key}')"` };
-    } else {
-      edit = { range: makeRange(text, s, e), newText: `{{ $t('${key}') }}` };
+    if (!functions.length && !BUILTIN_KEY_RE.test(key)) {
+      const stem = fileStem(filePath);
+      prefix = BUILTIN_KEY_RE.test(stem) ? stem : slugify(stem);
+      keySource = 'filename';
+      key = uniqueKey(prefix + '.' + slug, defaultFlat);
+      if (!key) return [];
     }
+    const callee = includeBuiltins && BUILTIN_KEY_RE.test(key) ? '$t' : functions[0];
+    const attr = attributeLiteralContext(text, s, e);
+    const edit = {
+      range: makeRange(text, attr?.attrStart ?? s, attr?.attrEnd ?? e),
+      newText: formatExtractCall(callee, key, attr),
+    };
     return [{ title: `Extract to i18n key "${key}"`, diagnostic, key, keySource, value, edit }];
   });
+}
+
+function formatExtractCall(callee, key, attr) {
+  if (attr) {
+    const literal = escapeHtml(escapeJsString(key, "'"));
+    return `:${attr.name}="${callee}(${literal})"`;
+  }
+  const quote = key.includes("'") && !key.includes('"') ? '"' : "'";
+  const literal = key.includes(quote) || /[\\\r\n\u2028\u2029&<>{}]/.test(key)
+    ? markupFreeJsString(key, quote)
+    : quote + key + quote;
+  return `{{ ${callee}(${literal}) }}`;
 }
 
 const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
@@ -1202,8 +1817,8 @@ function descendByAnchor(prefix, ancestors, flat) {
  * Prefix for a new extracted key: common prefix of keys in the nearest ancestor
  * element that has any, else of all keys in the file, else the file stem.
  */
-function deriveKeyPrefix(text, language, filePath, s, e, flat) {
-  const keys = extractI18nKeys(text);
+function deriveKeyPrefix(text, language, filePath, s, e, flat, options = {}) {
+  const keys = extractI18nKeys(text, options);
   if (keys.length && (language === 'vue' || language === 'html')) {
     const ancestors = scanElements(text)
       .filter((el) => el.start <= s && el.end >= e && el.tag !== 'template')
@@ -1279,12 +1894,13 @@ function uniqueKey(base, flat) {
  * 'typescript' | 'typescriptreact' | 'javascript' (JSX enabled). Source files
  * only inline real call expressions, replaced by a JS string literal.
  */
-export function getInlineCodeActions(text, language, range, locales = {}) {
+export function getInlineCodeActions(text, language, range, locales = {}, options = {}) {
+  if (language === 'svelte') return [];
   const isTemplate = language === 'vue' || language === 'html';
   const offset = positionToOffset(text, range.start);
   const endOffset = positionToOffset(text, range.end || range.start);
   // Cursor (or selection) must sit inside the call; a whole-file range offers nothing.
-  const item = extractI18nKeys(text, { includeStaticAttrCalls: isTemplate }).find((c) => c.call && offset >= c.call.start && endOffset <= c.call.end);
+  const item = extractI18nKeys(text, { ...options, includeStaticAttrCalls: isTemplate }).find((c) => c.call && offset >= c.call.start && endOffset <= c.call.end);
   if (!item || item.call.argCount !== 1) return [];
   const { start, end, quote } = item.call;
   const target = isTemplate
@@ -1314,7 +1930,7 @@ function inlineEdit(text, target, start, end, quote, value) {
   // Braces stay inside a bound JS string, not a plain attribute Vue could re-read.
   if (target.bound && (target.keepBound || /[{}]/.test(value))) {
     const jsQuote = target.quote === '"' ? "'" : '"';
-    return replace(target.start, target.end, `:${target.name}=${target.quote}${escapeHtmlAttribute(escapeJsString(value, jsQuote), target.quote)}${target.quote}`);
+    return replace(target.start, target.end, `:${target.name}=${target.quote}${escapeHtml(escapeJsString(value, jsQuote), target.quote)}${target.quote}`);
   }
   return replace(target.start, target.end, `${target.name}="${escapeMarkup(value)}"`);
 }
@@ -1329,18 +1945,14 @@ function markupFreeJsString(value, quote) {
   return quote + escaped + quote;
 }
 
-function escapeHtml(value) {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function escapeHtml(value, quote = '"') {
+  const escaped = value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return quote === "'" ? escaped.replace(/'/g, '&#39;') : escaped.replace(/"/g, '&quot;');
 }
 
 // HTML parsing turns a literal CR (or CRLF) into LF; a character reference keeps it.
 function escapeMarkup(value) {
   return escapeHtml(value).replace(/\r/g, '&#13;');
-}
-
-function escapeHtmlAttribute(value, quote) {
-  const escaped = escapeHtml(value);
-  return quote === "'" ? escaped.replace(/'/g, '&#39;') : escaped;
 }
 
 function escapeJsString(value, quote) {
@@ -1414,14 +2026,37 @@ function normalizeLocaleName(name) {
   return String(name || '').trim().replace(/_/g, '-').toLowerCase();
 }
 
-export function getCompletions(prefix, locales, defaultLocale) {
+const BUILTIN_KEY_RE = /^[A-Za-z0-9_.:-]+$/;
+const BUILTIN_KEY_PREFIX_RE = /^[A-Za-z0-9_.:-]*/;
+
+function escapeCompletionKey(key, quote, svelteAttrQuote = null) {
+  const escaped = key.replace(/[\\'"`&<>]/g, (ch) => {
+    // Svelte parses the JavaScript inside attribute braces before decoding HTML.
+    if (svelteAttrQuote && (ch === svelteAttrQuote || '&<>'.includes(ch))) {
+      return '\\x' + ch.charCodeAt(0).toString(16);
+    }
+    return ch === '\\' || ch === quote ? '\\' + ch : ch;
+  });
+  return quote === '`' ? escaped.replace(/\$\{/g, '\\${') : escaped;
+}
+
+export function getCompletions(prefix, locales, defaultLocale, replaceRange, context = {}) {
   const keys = new Set();
   for (const locale of Object.values(locales)) for (const key of Object.keys(locale.flat)) keys.add(key);
   const preferred = resolvePreferredLocale(locales, defaultLocale);
   return [...keys]
     .filter((key) => key.startsWith(prefix))
+    .filter((key) => context.kind !== 'builtinAttr' || BUILTIN_KEY_RE.test(key))
+    .filter((key) => !context.quote || !/[\r\n]/.test(key))
     .sort()
-    .map((key) => ({ label: key, kind: 12, detail: preferred?.flat[key] || undefined, insertText: key }));
+    .map((key) => {
+      const item = { label: key, kind: 12, detail: preferred?.flat[key] || undefined };
+      let newText = context.quote ? escapeCompletionKey(key, context.quote, context.svelte ? context.attrQuote : null) : key;
+      if (context.attrQuote && !context.svelte) newText = escapeHtml(newText, context.attrQuote);
+      if (replaceRange) item.textEdit = { range: replaceRange, newText };
+      else item.insertText = newText;
+      return item;
+    });
 }
 
 
@@ -1462,24 +2097,264 @@ export function localeKeyAtPosition(locale, filePath, text, position) {
   return !isJson && lineFallbackCount === 1 ? lineFallback : undefined;
 }
 
-export function getCompletionPrefix(text, position) {
-  const before = text.slice(0, positionToOffset(text, position));
-  const { ranges: opaque } = computeOpaqueRanges(before);
-  const patterns = [
-    /(?:\x24tc?|\btc?|\bi18n\.tc?)\s*\(\s*['"]([A-Za-z0-9_.:-]*)$/,
-    /\bformatMessage\s*\(\s*\{[^}]*?\bid\s*:\s*['"]([A-Za-z0-9_.:-]*)$/,
-    /\b(?:keypath|i18nKey)\s*=\s*['"]([A-Za-z0-9_.:-]*)$/,
-    /\bv-t\s*=\s*"'([A-Za-z0-9_.:-]*)$/,
-    /\bv-t\s*=\s*'\x22([A-Za-z0-9_.:-]*)$/,
-    /\bv-t\s*=\s*"\s*\{\s*path\s*:\s*['"]([A-Za-z0-9_.:-]*)$/,
-  ];
-  for (const re of patterns) {
-    const match = before.match(re);
-    if (!match || isOpaque(opaque, match.index)) continue;
-    if (/[\w$:@#-]/.test(before[match.index - 1] || '')) continue;
-    return match[1];
+function matchCompletionSuffix(before, re, opaque, boundaryRe) {
+  let offset = 0;
+  while (offset <= before.length) {
+    const match = before.slice(offset).match(re);
+    if (!match) return undefined;
+    const index = offset + match.index;
+    const hasBoundaryChar = boundaryRe
+      ? boundaryRe.test(before[index - 1] || '')
+      : hasIdentifierCharBefore(before, index);
+    if (!isOpaque(opaque, index) && !hasBoundaryChar) {
+      return match;
+    }
+    offset = index + 1;
   }
   return undefined;
+}
+
+export function getCompletionPrefix(text, position, options = {}) {
+  return getCompletionContext(text, position, options)?.prefix;
+}
+
+const BUILTIN_COMPLETION_RULES = [
+  /(?:\x24tc?|\btc?|\bi18n\.tc?)\s*\(\s*(['"])([A-Za-z0-9_.:-]*)$/,
+  /\bformatMessage\s*\(\s*\{[^}]*?\bid\s*:\s*(['"])([A-Za-z0-9_.:-]*)$/,
+];
+const ATTR_COMPLETION_RULES = [
+  /\b(?:keypath|i18nKey)\s*=\s*(['"])([A-Za-z0-9_.:-]*)$/,
+  /\bv-t\s*=\s*"(')([A-Za-z0-9_.:-]*)$/,
+  /\bv-t\s*=\s*'(")([A-Za-z0-9_.:-]*)$/,
+  /\bv-t\s*=\s*"\s*\{\s*path\s*:\s*(['"])([A-Za-z0-9_.:-]*)$/,
+];
+
+function keyLiteralBody(quote, escapes) {
+  const templateGuard = quote === '`' ? '(?!\\$\\{)' : '';
+  return `(?:${escapes.source}|${templateGuard}[^${quote}\\\\\\r\\n])*`;
+}
+
+function hasBalancedKeyParens(rawPrefix, suffix) {
+  let depth = 0;
+  for (let i = 0; i < rawPrefix.length; i++) {
+    const ch = rawPrefix[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+  }
+  for (let i = 0; i < suffix.length; i++) {
+    const ch = suffix[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+function isValidCompletedCallLine(callPrefix, after, quoteEndIndex, suffix, attr, svelte) {
+  const parenOffset = callPrefix.indexOf('(');
+  let callArgsAndTail;
+  let argQuoteEnd;
+  if (attr && !svelte) {
+    const attrClose = after.indexOf(attr.quote, quoteEndIndex + 1);
+    const rawTail = attrClose < 0 ? after : after.slice(0, attrClose);
+    const decodedArgsPrefix = decodeHTMLAttribute(callPrefix.slice(parenOffset));
+    callArgsAndTail = 'f' + decodedArgsPrefix + decodeHTMLAttribute(rawTail);
+    argQuoteEnd = 1 + decodedArgsPrefix.length + decodeHTMLAttribute(suffix).length;
+  } else {
+    const argsPrefix = callPrefix.slice(parenOffset);
+    callArgsAndTail = 'f' + argsPrefix + after.slice(0, Math.min(after.length, quoteEndIndex + 4096));
+    argQuoteEnd = 1 + argsPrefix.length + quoteEndIndex;
+  }
+
+  const { ranges } = computeOpaqueRanges(callArgsAndTail);
+  const stack = [];
+  let ri = 0;
+  let callClose;
+  for (let pos = 1; pos < callArgsAndTail.length;) {
+    while (ri < ranges.length && ranges[ri].end <= pos) ri++;
+    if (ri < ranges.length && pos >= ranges[ri].start) {
+      if (ranges[ri].unclosed) return false;
+      pos = ranges[ri].end;
+      continue;
+    }
+    const ch = callArgsAndTail[pos];
+    if (ch === '(') stack.push(')');
+    else if (ch === '[') stack.push(']');
+    else if (ch === '{') stack.push('}');
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (stack.pop() !== ch) return false;
+      if (stack.length === 0) { callClose = pos; break; }
+    }
+    pos++;
+  }
+  if (callClose === undefined) return false;
+
+  try {
+    const ast = parseExpression(callArgsAndTail.slice(0, callClose + 1), { plugins: ['typescript', 'jsx'] });
+    if (ast.type !== 'CallExpression' || ast.arguments[0]?.end !== argQuoteEnd + 1) return false;
+  } catch {
+    return false;
+  }
+
+  const lineBreak = /[\r\n\u2028\u2029]/;
+  let tailEnd = callClose + 1;
+  while (tailEnd < callArgsAndTail.length && !lineBreak.test(callArgsAndTail[tailEnd])) tailEnd++;
+
+  let extraDepth = 0;
+  let justClosedCall = true;
+  let topLevelSemi = -1;
+  let stopPos = tailEnd;
+  for (let pos = callClose + 1; pos < tailEnd;) {
+    while (ri < ranges.length && ranges[ri].end <= pos) ri++;
+    if (ri < ranges.length && pos >= ranges[ri].start) {
+      const r = ranges[ri];
+      if (r.unclosed) return false;
+      if (justClosedCall && r.kind === 'string') return false;
+      if ((r.kind === 'string' || r.kind === 'template') && r.end <= tailEnd
+        && /[\p{ID_Start}$_\d'"`\\]/u.test(callArgsAndTail[r.end] || '')) {
+        return false;
+      }
+      if (r.kind !== 'comment') justClosedCall = false;
+      pos = r.end;
+      continue;
+    }
+    const ch = callArgsAndTail[pos];
+    if (/\s/.test(ch)) { pos++; continue; }
+    if (ch === '<' && extraDepth === 0 && /^<\/script\s*>/i.test(callArgsAndTail.slice(pos))) {
+      stopPos = pos;
+      break;
+    }
+    if (ch === '\\') return false;
+    if (ch === '/' && callArgsAndTail[pos + 1] === '.' && !/[0-9]/.test(callArgsAndTail[pos + 2] || '')) return false;
+    justClosedCall = false;
+    if (ch === ';' && extraDepth === 0 && topLevelSemi < 0) topLevelSemi = pos;
+    if (ch === '(' || ch === '[' || ch === '{') extraDepth++;
+    else if (ch === '}') {
+      if (extraDepth === 0) { stopPos = pos; break; }
+      extraDepth--;
+    } else if ((ch === ')' || ch === ']') && extraDepth > 0) {
+      extraDepth--;
+    }
+    pos++;
+  }
+
+  if (topLevelSemi >= 0) {
+    let stmtEnd = stopPos;
+    if (extraDepth > 0) {
+      stmtEnd = callArgsAndTail.length;
+      for (let pos = tailEnd, rj = ri; pos < callArgsAndTail.length; pos++) {
+        while (rj < ranges.length && ranges[rj].end <= pos) rj++;
+        if (rj < ranges.length && pos >= ranges[rj].start) { pos = ranges[rj].end - 1; continue; }
+        if (callArgsAndTail[pos] === '<' && /^<\/script\s*>/i.test(callArgsAndTail.slice(pos))) {
+          stmtEnd = pos;
+          break;
+        }
+      }
+    }
+    const afterSemi = callArgsAndTail.slice(topLevelSemi + 1, stmtEnd);
+    if (/\S/.test(afterSemi)) {
+      try {
+        parseScript('for(;;)switch(0){case 0:' + afterSemi + '\n}', {
+          ...SCRIPT_PARSE_OPTIONS,
+          errorRecovery: false,
+          allowSuperOutsideMethod: true,
+          plugins: ['typescript', 'jsx'],
+        });
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function completionCallSuffix(callPrefix, after, quote, rawPrefix = '', attr, svelte = false) {
+  for (let i = 0; i < after.length && !/[\r\n\u2028\u2029]/.test(after[i]); i++) {
+    const ch = after[i];
+    if (attr && !svelte && ch === attr.quote) break;
+    if (ch === '\\') {
+      if (/[\r\n\u2028\u2029]/.test(after[i + 1])) break;
+      i++;
+    } else if (quote === '`' && ch === '$' && after[i + 1] === '{') {
+      break;
+    } else if (ch === quote) {
+      if (i === 0) return '';
+      const rest = after.slice(i + 1);
+      const trivia = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*)*/.exec(rest)[0];
+      const next = rest[trivia.length];
+      if (next !== ',' && next !== ')') return '';
+      const suffix = after.slice(0, i);
+      if (!hasBalancedKeyParens(rawPrefix, suffix)
+        || !isValidCompletedCallLine(callPrefix, after, i, suffix, attr, svelte)) {
+        return '';
+      }
+      return suffix;
+    }
+  }
+  return '';
+}
+
+function customCompletionContext(before, after, opaque, functions, attr, svelte) {
+  const escaped = [...functions].sort((a, b) => b.length - a.length).map(escapeRegExp);
+  const quotes = ["'", '"', '`'];
+  const svelteAttr = attr && svelte;
+  const escapes = svelteAttr ? SVELTE_ATTR_KEY_ESCAPE_RE : KEY_ESCAPE_RE;
+  const literal = quotes.map((quote) => `${quote}(${keyLiteralBody(quote, escapes)})`).join('|');
+  const re = new RegExp(`(?:${escaped.join('|')})\\s*\\(\\s*(?:${literal})$`);
+  const match = matchCompletionSuffix(before, re, opaque);
+  if (!match) return undefined;
+  const group = match.findIndex((value, index) => index > 0 && value !== undefined);
+  const quote = quotes[group - 1];
+  const rawPrefix = match[group];
+  const literalPrefix = attr && !svelte ? decodeHTMLAttribute(rawPrefix) : rawPrefix;
+  if (quote === '`' && after.startsWith('{') && /(?<!\\)(?:\\\\)*\$$/.test(literalPrefix)) return undefined;
+  return {
+    quote, kind: 'customCall', rawPrefix,
+    prefix: unescapeStaticKey(literalPrefix, svelteAttr),
+    suffix: completionCallSuffix(match[0], after, quote, rawPrefix, attr, svelte),
+  };
+}
+
+export function getCompletionContext(text, position, options = {}) {
+  const { detection, svelte = false } = options;
+  const resolved = resolveDetection(detection);
+  const before = text.slice(0, positionToOffset(text, position));
+  const caretOffset = before.length;
+  const after = text.slice(caretOffset);
+  const { ranges: opaque, attrExpressions } = computeOpaqueRanges(before, { svelte });
+  const attr = findOpaqueRange(attrExpressions, caretOffset - 1);
+  let context;
+  if (resolved.functions.length > 0) {
+    context = customCompletionContext(before, after, opaque, resolved.functions, attr, svelte);
+  }
+  if (!context && resolved.includeBuiltins) {
+    for (const re of BUILTIN_COMPLETION_RULES) {
+      const match = matchCompletionSuffix(before, re, opaque);
+      if (match) {
+        context = { quote: match[1], rawPrefix: match[2], prefix: match[2], kind: 'builtinCall' };
+        break;
+      }
+    }
+  }
+  if (!context && resolved.includeBuiltins) {
+    for (const re of ATTR_COMPLETION_RULES) {
+      const match = matchCompletionSuffix(before, re, opaque, /[\w$:@#.-]/);
+      if (match) {
+        context = { quote: match[1], rawPrefix: match[2], prefix: match[2], kind: 'builtinAttr' };
+        break;
+      }
+    }
+  }
+  if (!context) return undefined;
+  const { suffix = BUILTIN_KEY_PREFIX_RE.exec(after)[0], ...resolvedContext } = context;
+  const literal = context.kind === 'builtinAttr' && findOpaqueRange(opaque, caretOffset - 1);
+  return {
+    ...resolvedContext,
+    attrQuote: attr?.quote ?? (literal?.kind === 'attr' ? text[literal.start] : null),
+    svelte,
+    replaceRange: makeRange(text, caretOffset - context.rawPrefix.length, caretOffset + suffix.length),
+  };
 }
 
 export function findJsonKeyLocation(jsonText, key) {
@@ -1722,13 +2597,17 @@ export function findLocaleKeyLocation(text, key) {
 }
 
 
-export function getInlayHints(text, range, locales, defaultLocale, options = {}) {
+export function getInlayHints(text, range, locales, defaultLocale, options = {}, extractOptions = {}) {
   if (options.enabled === false) return [];
   const maxLength = options.maxLength ?? DEFAULT_CONFIG.inlayHints.maxLength;
   const preferred = resolvePreferredLocale(locales, defaultLocale);
   if (!preferred) return [];
+  const mergedExtractOptions = {
+    detection: extractOptions.detection ?? options.detection,
+    svelte: extractOptions.svelte ?? options.svelte ?? false,
+  };
 
-  return extractI18nKeys(text)
+  return extractI18nKeys(text, mergedExtractOptions)
     .filter((item) => isPositionInRange(item.range.start, range))
     .map((item) => {
       const value = preferred.flat[item.key];
@@ -1745,7 +2624,7 @@ export function getInlayHints(text, range, locales, defaultLocale, options = {})
 
 function inlayPositionAfterKeyLiteral(text, item) {
   const next = text[item.endOffset];
-  const offset = (next === '"' || next === "'") ? item.endOffset + 1 : item.endOffset;
+  const offset = (next === '"' || next === "'" || next === '`') ? item.endOffset + 1 : item.endOffset;
   return offsetToPosition(text, offset);
 }
 
@@ -1766,5 +2645,5 @@ function truncateInlayText(value, maxLength) {
 }
 
 function escapeRegExp(value) {
-  return value.replace(/[.*+?^()|[\]\{}]/g, '\\$&');
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
