@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows semantic versioning while it is developed locally.
 
+## [0.16.0] - 2026-12-05
+
+### Added
+
+- Svelte language support in `extension.toml` and the language server, including Svelte markup/script/style lexing, quoted attribute interpolations (`title="{l('...')}"`), Svelte control blocks (`{#if}`, `{#each}`, `{#await}`, `{#key}`, `{#snippet}`), and explicit exclusion of Svelte from Vue/HTML-only Extract/Inline/raw-text actions ([issue #9](https://github.com/yizixu/zed-i18n-lens/issues/9)).
+- Configurable `detection` rules in `.zed/i18nlensrc.json`, Zed LSP settings, and monorepo `packages`: `detection.functions` (custom wrapper functions with single/double/static-backtick literals, escaped delimiters, spaces/brackets, and full call/param metadata), `detection.keyMatchReg` (custom JS regexes with capture-group validation, opaque-range filtering, zero-width and iteration guards), and `detection.includeBuiltins` to opt out of built-in matchers.
+- Full `.html`/`.htm` language-server coverage for completion, inlay hints, parameter quick fixes, and find references alongside hover/definition/diagnostics.
+- Comprehensive unit and stdio LSP regression suite (`tests/detection.test.js` and `tests/lsp.test.js`, 248 tests total).
+
+### Fixed
+
+- Escaped completion edits safely for JS quotes, static template literals (`\${`), HTML/Vue attribute entities, and Svelte attribute interpolations, while replacing existing key suffixes without crossing unclosed call/statement boundaries.
+- Made Vue Extract choose quote-safe interpolation/attribute formatting and fall back to configured custom functions when generated keys exceed built-in `$t` characters (and omit Extract when built-ins are disabled with no custom functions configured).
+- Fixed duplicate key-span resolution to keep the outermost call metadata (preserving Inline for custom member chains like `i18nTools.t`), lookbehind regex spans starting at the opening quote, Unicode identifier boundaries, and commented parameter arguments.
+- Fixed `escapeRegExp` (`\` and `$`), backtick inlay hint placement, CommonMark hover code spans, line-offset lookup performance on large files (cached binary search), and deduplicated repeated invalid-config warnings across saves.
+
+### Changed
+
+- Updated `README.md`, `.zed/i18nlensrc.example.json`, and `ROADMAP.md` with custom detection, Svelte support, escape rules, and `keyMatchReg` performance guidance.
+- Bumped extension/package/Cargo version from `0.15.0` to `0.16.0`.
+
 ## [0.15.0] - 2026-11-07
 
 ### Added

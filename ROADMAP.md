@@ -10,12 +10,12 @@
 
 ## 当前状态
 
-当前代码已具备（v0.15.0 发布准备中，尚未发布到 npm）：
+当前代码已具备（v0.16.0）：
 
 - Zed Dev Extension 可加载，已通过 npm 发布 `i18n-lens-language-server`
 - Language Server 可通过 `--stdio` 启动
-- 支持文件：`.vue`、`.ts`、`.tsx`、`.js`、`.jsx`、`.html`、`.json`、`.jsonc`
-- 识别写法：`$t`/`t`/`tc`/`$tc`/`i18n.t`/`i18n.tc`、`v-t="'key'"`、`v-t="{ path }"`、`<i18n-t keypath>`、react-i18next `<Trans i18nKey>`、react-intl `formatMessage({ id })`
+- 支持文件：`.vue`、`.svelte`、`.ts`、`.tsx`、`.js`、`.jsx`、`.html`、`.json`、`.jsonc`
+- 识别写法：`$t`/`t`/`tc`/`$tc`/`i18n.t`/`i18n.tc`、`v-t="'key'"`、`v-t="{ path }"`、`<i18n-t keypath>`、react-i18next `<Trans i18nKey>`、react-intl `formatMessage({ id })`，以及可配置的 `detection.functions` / `detection.keyMatchReg` / `detection.includeBuiltins`
 - 支持 locale 形态：
   - `src/locales/*.json`、`src/i18n/*.json`、`locales/*.json`、`i18n/*.json`
   - 目录式：`src/locales/<locale>/<ns>.json`（按文件名加命名空间前缀）
@@ -31,8 +31,8 @@
   - Extract / Inline：显式提取 Vue/HTML 模板原文到首选语言 JSON；把无参数翻译调用替换为所选语言的原文
   - References：从源码或 JSON/TS locale 定义查引用，隔离独立子包并包含尚未落盘的打开源码
   - 编辑安全：读取未保存 locale，版本化最小编辑，拒绝歧义 JSON 路径及目录路由
-- 项目配置 `.zed/i18nlensrc.json`（`defaultLocale` / `localeDirs` / `inlayHints` / `rawTextDiagnostics` / `packages`），支持 monorepo `packages` 多上下文
-- 自动化验证：`npm test`（纯函数 + 真实 stdio LSP 回归，202 项）
+- 项目配置 `.zed/i18nlensrc.json`（`defaultLocale` / `localeDirs` / `inlayHints` / `rawTextDiagnostics` / `detection` / `packages`），支持 monorepo `packages` 多上下文
+- 自动化验证：`npm test`（纯函数 + 真实 stdio LSP 回归，248 项）
 - Zed extension 编译验证：`cargo check --target wasm32-wasip1`
 
 ---
@@ -41,7 +41,14 @@
 
 按版本倒序，只列结果，细节见 `CHANGELOG.md`。
 
-### v0.15.0（待发布）: Extract / Inline
+### v0.16.0: Svelte 与自定义检测规则（Issue #9）
+
+- 新增 Svelte 语言支持（`.svelte`），支持模板/脚本/样式词法隔离与引号属性插值（如 `title="{l('...')}"`），并将 Extract / Inline / raw-text 明确限定在 Vue/HTML
+- 新增 `detection` 配置（`functions`、`keyMatchReg`、`includeBuiltins`），支持 Zed settings、`.zed/i18nlensrc.json` 与 monorepo `packages` 覆盖
+- `.html`/`.htm` 对齐完整 LSP 能力（Completion、Inlay Hints、参数 Quick Fix、Find References）
+- 补齐补全/Extract 引号与属性实体安全转义、大文件行偏移二分缓存、Unicode 词边界、参数注释兼容与告警去重；测试扩展至 248 项
+
+### v0.15.0: Extract / Inline
 
 - Extract / Inline 已通过 PR #4 合入，Rename 继续由 issue #2 单独跟踪
 - 提取仅在 Vue/HTML 光标或选区显式触发，不依赖 raw-text 诊断，也不改变其保守规则
@@ -151,7 +158,7 @@ node server/report.js --root . --format markdown
 
 **Status:** 部分完成。
 
-已覆盖 Vue I18n 复数、`<i18n-t>`、react-i18next `<Trans>`、react-intl `formatMessage`。仍可扩展：`<FormattedMessage id>`、`$te`/`te`（exists 检查）、函数名/属性名可配置。
+已覆盖 Vue I18n 复数、`<i18n-t>`、react-i18next `<Trans>`、react-intl `formatMessage`、Svelte 基础支持，以及可配置的 `detection.functions` / `detection.keyMatchReg` / `detection.includeBuiltins`。仍可扩展：`<FormattedMessage id>`、`$te`/`te`（exists 检查）。
 
 ### Task 5: 性能与缓存
 
