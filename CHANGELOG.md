@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows semantic versioning while it is developed locally.
 
+## [0.16.1] - 2026-12-06
+
+### Fixed
+
+- Read-only JSON locale lookup (`textDocument/definition`, `textDocument/references` declarations, `localeKeyAtPosition`, and locale parameter diagnostics) now tolerates unrelated duplicate keys elsewhere in the same JSON file, following `JSON.parse()` last-value semantics so Go to Definition and References continue to show JSON locale targets. Write edits (`insertNestedJsonKey`) still strictly refuse JSON files with duplicate keys.
+
+### Changed
+
+- Bumped extension/package/Cargo version from `0.16.0` to `0.16.1`.
+
 ## [0.16.0] - 2026-12-05
 
 ### Added

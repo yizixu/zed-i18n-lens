@@ -10,7 +10,7 @@
 
 ## 当前状态
 
-当前代码已具备（v0.16.0）：
+当前代码已具备（v0.16.1）：
 
 - Zed Dev Extension 可加载，已通过 npm 发布 `i18n-lens-language-server`
 - Language Server 可通过 `--stdio` 启动
@@ -32,7 +32,7 @@
   - References：从源码或 JSON/TS locale 定义查引用，隔离独立子包并包含尚未落盘的打开源码
   - 编辑安全：读取未保存 locale，版本化最小编辑，拒绝歧义 JSON 路径及目录路由
 - 项目配置 `.zed/i18nlensrc.json`（`defaultLocale` / `localeDirs` / `inlayHints` / `rawTextDiagnostics` / `detection` / `packages`），支持 monorepo `packages` 多上下文
-- 自动化验证：`npm test`（纯函数 + 真实 stdio LSP 回归，248 项）
+- 自动化验证：`npm test`（纯函数 + 真实 stdio LSP 回归，249 项）
 - Zed extension 编译验证：`cargo check --target wasm32-wasip1`
 
 ---
@@ -40,6 +40,10 @@
 ## 已完成
 
 按版本倒序，只列结果，细节见 `CHANGELOG.md`。
+
+### v0.16.1: 只读 JSON 定位兼容无关重复键
+
+- 只读跳转定义、引用声明定位与参数诊断兼容同文件其他无关重复键（遵循 `JSON.parse` 最终生效值语义），避免整份大 JSON 无法跳转；写入/创建 key 仍保持严格拒绝重复键；测试增至 249 项
 
 ### v0.16.0: Svelte 与自定义检测规则（Issue #9）
 
