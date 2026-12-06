@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like `v0.7.0` to publish the language server to npm. The extension
-# installs this npm package at runtime via the Zed Rust Extension API.
+# Push a tag like `v0.17.0` to publish the language server to npm and create a
+# matching GitHub Release with the packed tarball. The extension installs this
+# npm package at runtime via the Zed Rust Extension API.
 on:
   push:
     tags:
@@ -11,7 +12,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v5
@@ -51,3 +52,49 @@ jobs:
           fi
 
           npm publish --access public --provenance
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          VER="${TAG#v}"
+          PKG_NAME=$(node -p "require('./package.json').name")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists, skipping."
+            exit 0
+          fi
+
+          TARBALL_NAME=$(npm pack --silent --pack-destination "$RUNNER_TEMP" | tail -n 1)
+          TARBALL_PATH="$RUNNER_TEMP/$TARBALL_NAME"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          node -e '
+            const fs = require("node:fs");
+            const [ver, pkgName, outPath] = process.argv.slice(1);
+            const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+            const start = lines.findIndex((line) => line.startsWith(`## [${ver}]`));
+            let body = `Release v${ver}`;
+            if (start >= 0) {
+              let end = lines.length;
+              for (let i = start + 1; i < lines.length; i++) {
+                if (lines[i].startsWith("## [")) { end = i; break; }
+              }
+              body = lines.slice(start + 1, end).join("\n").trim() || body;
+            }
+            const notes = [
+              body,
+              "",
+              `The language server is published to npm as [\`${pkgName}@${ver}\`](https://www.npmjs.com/package/${pkgName}/v/${ver}); Zed installs it at runtime.`,
+              "",
+              "Full changelog: [CHANGELOG.md](https://github.com/yizixu/zed-i18n-lens/blob/main/CHANGELOG.md)",
+              "",
+            ].join("\n");
+            fs.writeFileSync(outPath, notes, "utf8");
+          ' "$VER" "$PKG_NAME" "$NOTES_FILE"
+
+          gh release create "$TAG" "$TARBALL_PATH" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE" \
+            --verify-tag
