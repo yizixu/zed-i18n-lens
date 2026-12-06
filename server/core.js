@@ -1383,7 +1383,7 @@ export function getLocaleParamConsistency(key, locales) {
 export function getLocaleParamDiagnostics(locale, filePath, text, locales) {
   if (!locale?.flat) return [];
   const isJson = /\.json$/i.test(filePath);
-  const jsonRoot = isJson ? parseJsonStructure(text) || null : undefined;
+  const jsonRoot = isJson ? parseJsonStructure(text, { allowDuplicates: true }) || null : undefined;
   const diagnostics = [];
   for (const key of Object.keys(locale.flat)) {
     const consistency = getLocaleParamConsistency(key, locales);
@@ -2082,7 +2082,7 @@ export function collectLocaleKeyTargets(locales, key, localeTexts = {}, defaultL
 export function localeKeyAtPosition(locale, filePath, text, position) {
   if (!locale || !locale.flat || !text || !position) return undefined;
   const isJson = /\.json$/i.test(filePath);
-  const jsonRoot = isJson ? parseJsonStructure(text) || null : undefined;
+  const jsonRoot = isJson ? parseJsonStructure(text, { allowDuplicates: true }) || null : undefined;
   let lineFallback;
   let lineFallbackCount = 0;
   for (const fullKey of Object.keys(locale.flat)) {
@@ -2361,7 +2361,7 @@ export function findJsonKeyLocation(jsonText, key) {
   return localeKeyRange(jsonText, key, true)?.start;
 }
 
-function localeKeyRange(text, key, isJson, jsonRoot = isJson ? parseJsonStructure(text) : undefined) {
+function localeKeyRange(text, key, isJson, jsonRoot = isJson ? parseJsonStructure(text, { allowDuplicates: true }) : undefined) {
   if (isJson) {
     const property = findJsonProperty(jsonRoot, key.split('.'));
     return property ? makeRange(text, property.start, property.end) : undefined;
@@ -2374,8 +2374,9 @@ function localeKeyRange(text, key, isJson, jsonRoot = isJson ? parseJsonStructur
 }
 
 // JSON.parse validates the grammar; this walk retains property-token and value
-// boundaries for edits. Maps avoid prototype keys and duplicate keys are refused.
-function parseJsonStructure(text) {
+// boundaries for edits. Maps avoid prototype keys; duplicate keys are refused
+// for writes, while read-only lookup follows JSON.parse's last-value semantics.
+function parseJsonStructure(text, { allowDuplicates = false } = {}) {
   try { JSON.parse(text); } catch { return undefined; }
   let offset = 0;
   let duplicate = false;
@@ -2428,7 +2429,7 @@ function parseJsonStructure(text) {
     return { start, end: offset, properties };
   }
   const root = value();
-  return duplicate ? undefined : root;
+  return duplicate && !allowDuplicates ? undefined : root;
 }
 
 function findJsonProperty(node, parts) {

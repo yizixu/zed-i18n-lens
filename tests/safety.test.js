@@ -82,6 +82,20 @@ test('JSON edits refuse scalar, null, array, duplicate and overlapping path conf
   assert.equal(findJsonKeyLocation('{"a.b":1,"a":{"b":2}}', 'a.b'), undefined);
 });
 
+test('read-only JSON lookup tolerates unrelated duplicate keys while writes still refuse them', () => {
+  const text = '{\n  "Login": {\n    "login": "登录"\n  },\n  "dup": "first",\n  "dup": "second"\n}\n';
+  assert.deepEqual(findJsonKeyLocation(text, 'Login.login'), { line: 2, character: 4 });
+  assert.deepEqual(findJsonKeyLocation(text, 'dup'), { line: 5, character: 2 });
+  assert.equal(insertNestedJsonKey(text, 'Login.logout', '退出'), undefined);
+  const locale = {
+    path: '/repo/zh-CN.json', files: ['/repo/zh-CN.json'],
+    flat: { 'Login.login': '登录', dup: 'second' },
+    keyFiles: { 'Login.login': '/repo/zh-CN.json', dup: '/repo/zh-CN.json' },
+  };
+  assert.equal(localeKeyAtPosition(locale, locale.path, text, { line: 2, character: 6 }), 'Login.login');
+  assert.equal(localeKeyAtPosition(locale, locale.path, text, { line: 5, character: 4 }), 'dup');
+});
+
 test('JSON lookup decodes escaped names and preserves the complete dotted key selection', () => {
   const text = '{"order.pay_now":"Pay","escaped\\u002ekey":"Escaped"}';
   const locale = {
