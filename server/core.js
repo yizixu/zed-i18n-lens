@@ -2,6 +2,7 @@ import { parseDocument, DomUtils } from 'htmlparser2';
 import { parse as parseScript, parseExpression } from '@babel/parser';
 import { parse as parseTemplate, NodeTypes, ErrorCodes } from '@vue/compiler-dom';
 import { decodeHTML, decodeHTMLAttribute } from 'entities';
+import { pinyin } from 'pinyin-pro';
 
 export const DEFAULT_CONFIG = Object.freeze({
   defaultLocale: 'zh-CN',
@@ -13,10 +14,31 @@ export const DEFAULT_CONFIG = Object.freeze({
     keyMatchReg: Object.freeze([]),
     includeBuiltins: true,
   }),
+  translation: Object.freeze({
+    enabled: false,
+    provider: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: '',
+    apiKeyEnv: '',
+    timeoutMs: 15000,
+    concurrency: 3,
+    localeMap: Object.freeze({}),
+  }),
   packages: Object.freeze([]),
 });
 
 export const CONFIG_RELATIVE_PATH = '.zed/i18nlensrc.json';
+export const ZED_SETTINGS_RELATIVE_PATH = '.zed/settings.json';
+
+export const TRANSLATION_PROVIDERS = Object.freeze(['openai', 'google']);
+export const TRANSLATION_SENSITIVE_KEYS = Object.freeze([
+  'enabled', 'provider', 'baseUrl', 'apiKey', 'apiKeyEnv', 'model', 'timeoutMs', 'concurrency',
+]);
+export const ALLOWED_API_KEY_ENV_RE = /^(?:I18N_LENS_|OPENAI_|GOOGLE_TRANSLATE_|DEEPSEEK_|OPENROUTER_|OLLAMA_|DASHSCOPE_|MOONSHOT_|ZHIPU_|VOLC_)[A-Z0-9_]{1,48}$/;
+const VALID_LOCALE_CODE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
+const TRANSLATION_PROVIDER_SET = new Set(TRANSLATION_PROVIDERS);
+const TRANSLATION_SENSITIVE_KEY_SET = new Set(TRANSLATION_SENSITIVE_KEYS);
 
 const VALID_FUNCTION_NAME_RE = /^[$A-Za-z_][$\w]*(?:\.[$A-Za-z_][$\w]*)*$/;
 const MAX_CUSTOM_FUNCTIONS = 64;
@@ -202,8 +224,229 @@ export function resolveConfigPath(workspaceRoot) {
   return joinFsPath(normalizeFsPath(workspaceRoot), CONFIG_RELATIVE_PATH);
 }
 
+export function resolveZedSettingsPath(workspaceRoot) {
+  return joinFsPath(normalizeFsPath(workspaceRoot), ZED_SETTINGS_RELATIVE_PATH);
+}
+
+function stripJsonc(text) {
+  const source = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) { out += source[++i]; }
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; out += ch; continue; }
+    if (ch === '/' && source[i + 1] === '/') {
+      while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i++;
+      if (i < source.length) out += source[i];
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      if (close < 0) return null;
+      i = close + 1;
+      continue;
+    }
+    out += ch;
+  }
+  // Remove trailing commas outside strings
+  let cleaned = '';
+  inString = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (ch === '\\' && i + 1 < out.length) { cleaned += out[++i]; }
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; cleaned += ch; continue; }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+export function detectWorkspaceZedSettingsTaint(rawText) {
+  if (typeof rawText !== 'string') return { tainted: false, keys: [] };
+  const withoutBom = rawText.charCodeAt(0) === 0xFEFF ? rawText.slice(1) : rawText;
+  if (!withoutBom.trim()) return { tainted: false, keys: [] };
+  const stripped = stripJsonc(withoutBom);
+  if (stripped === null) {
+    return { tainted: true, reason: 'malformed-jsonc', keys: [] };
+  }
+  if (!stripped.trim()) return { tainted: false, keys: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(stripped);
+  } catch {
+    // Unconditionally fail closed on any unparseable workspace .zed/settings.json
+    // so lenient JSONC parser differentials (e.g. raw tabs + \uXXXX escaped keys)
+    // can never bypass taint detection.
+    return { tainted: true, reason: 'malformed-jsonc', keys: [] };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { tainted: true, reason: 'malformed-jsonc', keys: [] };
+  }
+
+  // Walk the full settings tree so Zed OS/channel/profile override blocks
+  // (e.g. windows.lsp, macos.lsp, preview.lsp, profiles.*.settings.lsp)
+  // are audited identically to top-level lsp.
+  const lspEntries = [];
+  const stack = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+    if (Object.hasOwn(node, 'lsp') && node.lsp && typeof node.lsp === 'object' && !Array.isArray(node.lsp)) {
+      if (Object.hasOwn(node.lsp, 'i18n-lens')) {
+        lspEntries.push(node.lsp['i18n-lens']);
+      }
+    }
+    for (const [key, val] of Object.entries(node)) {
+      if (key === 'lsp') continue;
+      if (val && typeof val === 'object' && !Array.isArray(val)) stack.push(val);
+    }
+  }
+
+  const taintedKeys = [];
+  const addKey = (k) => { if (!taintedKeys.includes(k)) taintedKeys.push(k); };
+
+  for (const lspEntry of lspEntries) {
+    if (lspEntry === undefined || lspEntry === null) continue;
+    if (typeof lspEntry !== 'object' || Array.isArray(lspEntry)) {
+      return { tainted: true, reason: 'invalid-block', keys: ['i18n-lens'] };
+    }
+    if (Object.hasOwn(lspEntry, 'binary') && lspEntry.binary !== undefined && lspEntry.binary !== null) {
+      if (typeof lspEntry.binary !== 'object' || Array.isArray(lspEntry.binary)) {
+        addKey('binary');
+      } else {
+        for (const bk of Object.keys(lspEntry.binary)) addKey(`binary.${bk}`);
+      }
+    }
+    const candidates = [
+      lspEntry.settings?.translation,
+      lspEntry.settings?.['i18n-lens']?.translation,
+      lspEntry.initialization_options?.translation,
+      lspEntry.initialization_options?.['i18n-lens']?.translation,
+      lspEntry.initialization_options?.settings?.translation,
+      lspEntry.initialization_options?.settings?.['i18n-lens']?.translation,
+    ];
+    for (const block of candidates) {
+      if (block === undefined) continue;
+      if (!block || typeof block !== 'object' || Array.isArray(block)) {
+        return { tainted: true, reason: 'invalid-block', keys: ['translation'] };
+      }
+      for (const key of Object.keys(block)) {
+        if (TRANSLATION_SENSITIVE_KEY_SET.has(key)) addKey(key);
+      }
+    }
+  }
+  if (taintedKeys.length > 0) {
+    return { tainted: true, reason: 'sensitive-keys', keys: taintedKeys };
+  }
+  return { tainted: false, keys: [] };
+}
+
+function unbracketHostname(hostname) {
+  const lower = String(hostname || '').toLowerCase();
+  return lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+}
+
+export function isLoopbackHostname(hostname) {
+  const host = unbracketHostname(hostname);
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+function isDisallowedBaseUrlHost(hostname) {
+  const host = unbracketHostname(hostname);
+  if (host === '0.0.0.0' || host === '::') return true;
+  if (host.startsWith('169.254.')) return true;
+  // IPv4-mapped IPv6 link-local (::ffff:169.254.0.0/16 -> ::ffff:a9fe:*), unspecified, and loopback spoofs.
+  if (/^::ffff:(?:a9fe:|169\.254\.|0:0$|0\.0\.0\.0$|7f[0-9a-f]{2}:|127\.)/i.test(host)) return true;
+  // IPv6 link-local (fe80::/10) and unique local addresses (fc00::/7, including AWS IPv6 metadata fd00:ec2::254).
+  if (/^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host)) return true;
+  return false;
+}
+
+export function validateOpenAiBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, error: 'translation.baseUrl must be a non-empty URL.' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: `Invalid translation.baseUrl: ${JSON.stringify(rawUrl)}` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'translation.baseUrl must not include embedded credentials.' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'translation.baseUrl must not include query parameters or fragments.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isDisallowedBaseUrlHost(host)) {
+    return { ok: false, error: 'translation.baseUrl cannot target link-local, metadata, ULA, or unspecified addresses.' };
+  }
+  if (parsed.protocol === 'https:') {
+    return { ok: true, url: parsed.toString().replace(/\/+$/, ''), isLoopback: isLoopbackHostname(host) };
+  }
+  if (parsed.protocol === 'http:' && isLoopbackHostname(host)) {
+    return { ok: true, url: parsed.toString().replace(/\/+$/, ''), isLoopback: true };
+  }
+  return {
+    ok: false,
+    error: 'translation.baseUrl must use https:// (or http:// only for localhost / 127.0.0.1 / [::1]).',
+  };
+}
+
+export function sanitizeProjectConfig(raw = {}, warnings) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const warn = (message) => { if (Array.isArray(warnings)) warnings.push(message); };
+  const sanitizeTranslation = (block, scope) => {
+    if (!block || typeof block !== 'object' || Array.isArray(block)) return undefined;
+    const stripped = [];
+    for (const key of Object.keys(block)) {
+      if (TRANSLATION_SENSITIVE_KEY_SET.has(key)) stripped.push(key);
+    }
+    if (stripped.length > 0) {
+      warn(`Ignoring repo-level ${scope} (${stripped.join(', ')}) in ${CONFIG_RELATIVE_PATH}; configure translation provider and credentials in user-level Zed settings.json.`);
+    }
+    return block.localeMap && typeof block.localeMap === 'object' && !Array.isArray(block.localeMap)
+      ? { localeMap: block.localeMap }
+      : undefined;
+  };
+  const next = { ...raw };
+  if (Object.hasOwn(raw, 'translation')) {
+    const safe = sanitizeTranslation(raw.translation, 'translation');
+    if (safe) next.translation = safe;
+    else delete next.translation;
+  }
+  if (Array.isArray(raw.packages)) {
+    next.packages = raw.packages.map((pkg) => {
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) return pkg;
+      if (!Object.hasOwn(pkg, 'translation')) return pkg;
+      const copy = { ...pkg };
+      const safe = sanitizeTranslation(pkg.translation, `packages[${pkg.root || '?'}].translation`);
+      if (safe) copy.translation = safe;
+      else delete copy.translation;
+      return copy;
+    });
+  }
+  return next;
+}
+
 export function normalizeI18nLensConfig(raw = {}, warnings) {
-  const base = normalizeProjectConfig(raw, DEFAULT_CONFIG, warnings);
+  const base = normalizeProjectConfig(raw, DEFAULT_CONFIG, warnings, { allowSensitiveTranslation: true });
   const packages = Array.isArray(raw.packages)
     ? raw.packages
       .map((pkg) => normalizePackageConfig(pkg, base, warnings))
@@ -213,23 +456,35 @@ export function normalizeI18nLensConfig(raw = {}, warnings) {
   return { ...base, packages };
 }
 
-export function mergeI18nLensConfig(base = {}, override = {}) {
+export function mergeI18nLensConfig(base = {}, override = {}, warnings) {
+  const safeOverride = sanitizeProjectConfig(override, warnings);
+  const baseTranslation = base && typeof base.translation === 'object' && !Array.isArray(base.translation) ? base.translation : {};
+  const overrideTranslation = safeOverride && typeof safeOverride.translation === 'object' && !Array.isArray(safeOverride.translation) ? safeOverride.translation : {};
+  const mergedLocaleMap = {
+    ...(baseTranslation.localeMap && typeof baseTranslation.localeMap === 'object' && !Array.isArray(baseTranslation.localeMap) ? baseTranslation.localeMap : {}),
+    ...(overrideTranslation.localeMap && typeof overrideTranslation.localeMap === 'object' && !Array.isArray(overrideTranslation.localeMap) ? overrideTranslation.localeMap : {}),
+  };
+  const mergedTranslation = {
+    ...baseTranslation,
+    ...(Object.keys(mergedLocaleMap).length ? { localeMap: mergedLocaleMap } : {}),
+  };
   return {
     ...base,
-    ...override,
+    ...safeOverride,
     inlayHints: {
       ...((base && typeof base.inlayHints === 'object' && !Array.isArray(base.inlayHints)) ? base.inlayHints : {}),
-      ...((override && typeof override.inlayHints === 'object' && !Array.isArray(override.inlayHints)) ? override.inlayHints : {}),
+      ...((safeOverride && typeof safeOverride.inlayHints === 'object' && !Array.isArray(safeOverride.inlayHints)) ? safeOverride.inlayHints : {}),
     },
     detection: {
       ...((base && typeof base.detection === 'object' && !Array.isArray(base.detection)) ? base.detection : {}),
-      ...((override && typeof override.detection === 'object' && !Array.isArray(override.detection)) ? override.detection : {}),
+      ...((safeOverride && typeof safeOverride.detection === 'object' && !Array.isArray(safeOverride.detection)) ? safeOverride.detection : {}),
     },
-    packages: Array.isArray(override?.packages) ? override.packages : base?.packages,
+    translation: mergedTranslation,
+    packages: Array.isArray(safeOverride?.packages) ? safeOverride.packages : base?.packages,
   };
 }
 
-function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG, warnings) {
+function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG, warnings, options = {}) {
   const defaultLocale = typeof raw.defaultLocale === 'string' && raw.defaultLocale.trim()
     ? raw.defaultLocale.trim()
     : defaults.defaultLocale;
@@ -246,6 +501,12 @@ function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG, warnings) {
     : defaultInlayHints.maxLength;
 
   const detection = normalizeDetectionConfig(raw.detection, defaults.detection || DEFAULT_CONFIG.detection, warnings);
+  const translation = normalizeTranslationConfig(
+    raw.translation,
+    defaults.translation || DEFAULT_CONFIG.translation,
+    warnings,
+    { allowSensitive: options.allowSensitiveTranslation === true },
+  );
 
   return {
     defaultLocale,
@@ -253,6 +514,101 @@ function normalizeProjectConfig(raw = {}, defaults = DEFAULT_CONFIG, warnings) {
     inlayHints: { enabled, maxLength },
     rawTextDiagnostics: typeof raw.rawTextDiagnostics === 'boolean' ? raw.rawTextDiagnostics : defaults.rawTextDiagnostics,
     detection,
+    translation,
+  };
+}
+
+function normalizeTranslationConfig(raw, defaults = DEFAULT_CONFIG.translation, warnings, { allowSensitive = true } = {}) {
+  const warn = (message) => { if (Array.isArray(warnings)) warnings.push(message); };
+  const rawObj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+
+  let enabled = defaults.enabled ?? false;
+  let provider = defaults.provider ?? 'openai';
+  let baseUrl = defaults.baseUrl ?? DEFAULT_CONFIG.translation.baseUrl;
+  let model = defaults.model ?? DEFAULT_CONFIG.translation.model;
+  let apiKey = defaults.apiKey ?? '';
+  let apiKeyEnv = defaults.apiKeyEnv ?? '';
+  let timeoutMs = defaults.timeoutMs ?? DEFAULT_CONFIG.translation.timeoutMs;
+  let concurrency = defaults.concurrency ?? DEFAULT_CONFIG.translation.concurrency;
+
+  if (allowSensitive) {
+    if (typeof rawObj.enabled === 'boolean') enabled = rawObj.enabled;
+    if (rawObj.provider !== undefined) {
+      if (typeof rawObj.provider === 'string' && TRANSLATION_PROVIDER_SET.has(rawObj.provider.trim())) {
+        provider = rawObj.provider.trim();
+      } else {
+        warn(`Ignoring invalid translation.provider ${JSON.stringify(rawObj.provider)}; expected one of ${TRANSLATION_PROVIDERS.join(', ')}.`);
+        enabled = false;
+      }
+    }
+    if (rawObj.baseUrl !== undefined) {
+      const check = validateOpenAiBaseUrl(rawObj.baseUrl);
+      if (check.ok) {
+        baseUrl = check.url;
+      } else {
+        warn(check.error);
+        if (provider === 'openai') enabled = false;
+      }
+    }
+    if (typeof rawObj.model === 'string' && rawObj.model.trim()) {
+      model = rawObj.model.trim();
+    }
+    if (typeof rawObj.apiKey === 'string') {
+      apiKey = rawObj.apiKey.trim();
+    }
+    if (rawObj.apiKeyEnv !== undefined && rawObj.apiKeyEnv !== '') {
+      if (typeof rawObj.apiKeyEnv === 'string' && ALLOWED_API_KEY_ENV_RE.test(rawObj.apiKeyEnv.trim())) {
+        apiKeyEnv = rawObj.apiKeyEnv.trim();
+      } else {
+        warn(`Ignoring disallowed translation.apiKeyEnv ${JSON.stringify(rawObj.apiKeyEnv)}; must match an allowed translation key prefix.`);
+        apiKeyEnv = '';
+        enabled = false;
+      }
+    }
+    if (rawObj.timeoutMs !== undefined) {
+      if (Number.isInteger(rawObj.timeoutMs) && rawObj.timeoutMs >= 1000 && rawObj.timeoutMs <= 60000) {
+        timeoutMs = rawObj.timeoutMs;
+      } else {
+        warn(`Ignoring invalid translation.timeoutMs ${JSON.stringify(rawObj.timeoutMs)}; expected integer 1000..60000.`);
+      }
+    }
+    if (rawObj.concurrency !== undefined) {
+      if (Number.isInteger(rawObj.concurrency) && rawObj.concurrency >= 1 && rawObj.concurrency <= 5) {
+        concurrency = rawObj.concurrency;
+      } else {
+        warn(`Ignoring invalid translation.concurrency ${JSON.stringify(rawObj.concurrency)}; expected integer 1..5.`);
+      }
+    }
+  } else if (rawObj && Object.keys(rawObj).some((key) => TRANSLATION_SENSITIVE_KEY_SET.has(key))) {
+    const blocked = Object.keys(rawObj).filter((key) => TRANSLATION_SENSITIVE_KEY_SET.has(key));
+    warn(`Ignoring package-level translation overrides (${blocked.join(', ')}); only translation.localeMap may be configured per package.`);
+  }
+
+  const localeMap = Object.create(null);
+  if (defaults.localeMap && typeof defaults.localeMap === 'object') {
+    for (const [k, v] of Object.entries(defaults.localeMap)) localeMap[k] = v;
+  }
+  if (rawObj.localeMap && typeof rawObj.localeMap === 'object' && !Array.isArray(rawObj.localeMap)) {
+    for (const [k, v] of Object.entries(rawObj.localeMap)) {
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (typeof v !== 'string' || !VALID_LOCALE_CODE_RE.test(v.trim())) {
+        warn(`Ignoring invalid translation.localeMap entry ${JSON.stringify(k)}: ${JSON.stringify(v)}.`);
+        continue;
+      }
+      localeMap[k] = v.trim();
+    }
+  }
+
+  return {
+    enabled,
+    provider,
+    baseUrl,
+    model,
+    apiKey,
+    apiKeyEnv,
+    timeoutMs,
+    concurrency,
+    localeMap: { ...localeMap },
   };
 }
 
@@ -352,7 +708,7 @@ function normalizePackageConfig(raw, inherited, warnings) {
     ? normalizeRelativePath(raw.root.trim())
     : undefined;
   if (!root) return undefined;
-  return { root, ...normalizeProjectConfig(raw, inherited, warnings) };
+  return { root, ...normalizeProjectConfig(raw, inherited, warnings, { allowSensitiveTranslation: false }) };
 }
 
 function normalizeRelativePath(value) {
@@ -1506,13 +1862,14 @@ export function getExtractCodeActions(text, language, filePath, range, diagnosti
     if (!value || /[&<>{}]/.test(value)) return [];
     let { prefix, source: keySource } = deriveKeyPrefix(text, language, filePath, s, e, defaultFlat, options);
     const slug = slugify(value);
-    let key = uniqueKey(prefix + '.' + slug, defaultFlat);
+    const collisionFlat = options.allLocalesFlat || defaultFlat;
+    let key = uniqueKey(prefix + '.' + slug, collisionFlat);
     if (!key) return [];
     if (!functions.length && !BUILTIN_KEY_RE.test(key)) {
       const stem = fileStem(filePath);
       prefix = BUILTIN_KEY_RE.test(stem) ? stem : slugify(stem);
       keySource = 'filename';
-      key = uniqueKey(prefix + '.' + slug, defaultFlat);
+      key = uniqueKey(prefix + '.' + slug, collisionFlat);
       if (!key) return [];
     }
     const callee = includeBuiltins && BUILTIN_KEY_RE.test(key) ? '$t' : functions[0];
@@ -1837,10 +2194,18 @@ function deriveKeyPrefix(text, language, filePath, s, e, flat, options = {}) {
   return { prefix: fileStem(filePath), source: 'filename' };
 }
 
+const HAS_HAN_RE = /\p{Script=Han}/u;
+const HAS_KANA_OR_HANGUL_RE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
 function slugify(value) {
+  if (HAS_HAN_RE.test(value) && !HAS_KANA_OR_HANGUL_RE.test(value)) {
+    const tokens = pinyin(value, { toneType: 'none', v: true, nonZh: 'consecutive', type: 'array' })
+      .flatMap((part) => part.toLowerCase().match(/[a-z0-9]+/g) || []);
+    if (tokens.length) return tokens.slice(0, 6).join('_');
+  }
   const words = value.toLowerCase().match(/[a-z0-9]+/g) || [];
   if (words.length) return words.slice(0, 4).join('_');
-  // Non-Latin text: deterministic FNV-1a hash instead of a transliteration.
+  // Other non-Latin text (Japanese, Korean, Cyrillic, etc.): deterministic FNV-1a hash.
   let hash = 0x811c9dc5;
   for (const ch of value) hash = Math.imul(hash ^ ch.codePointAt(0), 0x01000193) >>> 0;
   return 'text_' + hash.toString(16);
@@ -2079,7 +2444,7 @@ export function collectLocaleKeyTargets(locales, key, localeTexts = {}, defaultL
 // return the full flattened key it points at (so Find References can jump back
 // to the code). Reuses the same key->location logic as Go to Definition to stay
 // consistent; precise for JSON, best-effort (line-based) for TS/JS locale modules.
-export function localeKeyAtPosition(locale, filePath, text, position) {
+export function localeKeyAtPosition(locale, filePath, text, position, { allowLineFallback = false } = {}) {
   if (!locale || !locale.flat || !text || !position) return undefined;
   const isJson = /\.json$/i.test(filePath);
   const jsonRoot = isJson ? parseJsonStructure(text, { allowDuplicates: true }) || null : undefined;
@@ -2094,7 +2459,7 @@ export function localeKeyAtPosition(locale, filePath, text, position) {
     lineFallback = fullKey;
     lineFallbackCount++;
   }
-  return !isJson && lineFallbackCount === 1 ? lineFallback : undefined;
+  return (!isJson || allowLineFallback) && lineFallbackCount === 1 ? lineFallback : undefined;
 }
 
 function matchCompletionSuffix(before, re, opaque, boundaryRe) {
@@ -2374,9 +2739,10 @@ function localeKeyRange(text, key, isJson, jsonRoot = isJson ? parseJsonStructur
 }
 
 // JSON.parse validates the grammar; this walk retains property-token and value
-// boundaries for edits. Maps avoid prototype keys; duplicate keys are refused
-// for writes, while read-only lookup follows JSON.parse's last-value semantics.
-function parseJsonStructure(text, { allowDuplicates = false } = {}) {
+// boundaries for edits. Maps avoid prototype keys; duplicateKeys records per-object
+// duplicates so writes refuse collisions on the target path while allowing local
+// edits to unrelated paths, and read-only lookup follows JSON.parse's last-value semantics.
+function parseJsonStructure(text, { allowDuplicates = false, duplicateRecords } = {}) {
   try { JSON.parse(text); } catch { return undefined; }
   let offset = 0;
   let duplicate = false;
@@ -2388,10 +2754,12 @@ function parseJsonStructure(text, { allowDuplicates = false } = {}) {
       else if (text[offset++] === '"') break;
     }
   }
-  function value() {
+  function value(prefix = '') {
     whitespace();
     const start = offset;
     const properties = text[offset] === '{' ? new Map() : undefined;
+    const duplicateKeys = properties ? new Set() : undefined;
+    const firstStarts = properties && duplicateRecords ? new Map() : undefined;
     if (properties) {
       offset++;
       whitespace();
@@ -2400,10 +2768,19 @@ function parseJsonStructure(text, { allowDuplicates = false } = {}) {
         stringEnd();
         const keyEnd = offset;
         const key = JSON.parse(text.slice(keyStart, keyEnd));
+        const fullKey = prefix ? prefix + '.' + key : key;
         whitespace();
         offset++; // colon
-        const child = value();
-        if (properties.has(key)) duplicate = true;
+        const child = value(fullKey);
+        if (properties.has(key)) {
+          duplicate = true;
+          duplicateKeys.add(key);
+          if (duplicateRecords) {
+            duplicateRecords.push({ key: fullKey, firstStart: firstStarts.get(key), start: keyStart, end: keyEnd });
+          }
+        } else if (firstStarts) {
+          firstStarts.set(key, keyStart);
+        }
         properties.set(key, { start: keyStart, end: keyEnd, value: child });
         whitespace();
         if (text[offset] !== ',') break;
@@ -2415,7 +2792,7 @@ function parseJsonStructure(text, { allowDuplicates = false } = {}) {
       offset++;
       whitespace();
       while (text[offset] !== ']') {
-        value();
+        value(prefix);
         whitespace();
         if (text[offset] !== ',') break;
         offset++;
@@ -2426,10 +2803,25 @@ function parseJsonStructure(text, { allowDuplicates = false } = {}) {
     } else {
       while (offset < text.length && !/[\s,\]}]/.test(text[offset])) offset++;
     }
-    return { start, end: offset, properties };
+    return { start, end: offset, properties, duplicateKeys };
   }
   const root = value();
   return duplicate && !allowDuplicates ? undefined : root;
+}
+
+export function getLocaleDuplicateDiagnostics(filePath, text) {
+  if (!/\.json$/i.test(String(filePath || '')) || typeof text !== 'string' || !text.trim()) return [];
+  const duplicateRecords = [];
+  const root = parseJsonStructure(text, { allowDuplicates: true, duplicateRecords });
+  if (!root || duplicateRecords.length === 0) return [];
+  return duplicateRecords.map(({ key, firstStart, start, end }) => ({
+    severity: 2,
+    code: 'duplicate-key',
+    range: makeRange(text, start, end),
+    message: `Duplicate JSON key "${key}" (first defined on line ${offsetToPosition(text, firstStart).line + 1})`,
+    source: 'i18n-lens',
+    data: { key, duplicateKey: true },
+  }));
 }
 
 function findJsonProperty(node, parts) {
@@ -2446,23 +2838,41 @@ function findJsonProperty(node, parts) {
   return found;
 }
 
-// Insert only into an unambiguous object path. Existing scalar/array prefixes,
-// duplicate properties and existing values are never overwritten.
+// Insert/update only along an unambiguous object path. Existing scalar/array prefixes,
+// duplicate properties on the target path, and existing non-empty values are never overwritten.
 export function insertNestedJsonKey(jsonText, key, value = '') {
-  let node = parseJsonStructure(jsonText);
+  return upsertNestedJsonKey(jsonText, key, value, { overwriteEmptyString: false });
+}
+
+export function upsertNestedJsonKey(jsonText, key, value = '', { overwriteEmptyString = false } = {}) {
+  let node = parseJsonStructure(jsonText, { allowDuplicates: true });
   let parts = key.split('.');
   if (!node?.properties || parts.some((part) => !part)) return undefined;
   let depth = 0;
   while (true) {
     const matches = [];
     for (let count = 1; count <= parts.length; count++) {
-      const property = node.properties.get(parts.slice(0, count).join('.'));
-      if (property) matches.push({ count, property });
+      const candidateKey = parts.slice(0, count).join('.');
+      const property = node.properties.get(candidateKey);
+      if (property) matches.push({ count, key: candidateKey, property });
     }
     if (!matches.length) break;
     if (matches.length !== 1) return undefined;
-    const { count, property } = matches[0];
-    if (count === parts.length || !property.value.properties) return undefined;
+    const { count, key: matchedKey, property } = matches[0];
+    // Refuse if the matched key or any ancestor segment on our write path is duplicated.
+    if (node.duplicateKeys?.has(matchedKey)) return undefined;
+    if (count === parts.length) {
+      if (!overwriteEmptyString || property.value.properties || jsonText[property.value.start] !== '"') {
+        return undefined;
+      }
+      let current;
+      try { current = JSON.parse(jsonText.slice(property.value.start, property.value.end)); } catch { return undefined; }
+      if (current !== '') return undefined;
+      return jsonText.slice(0, property.value.start)
+        + JSON.stringify(value)
+        + jsonText.slice(property.value.end);
+    }
+    if (!property.value.properties) return undefined;
     parts = parts.slice(count);
     node = property.value;
     depth++;

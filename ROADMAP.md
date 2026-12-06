@@ -10,7 +10,7 @@
 
 ## 当前状态
 
-当前代码已具备（v0.16.1）：
+当前代码已具备（v0.17.0）：
 
 - Zed Dev Extension 可加载，已通过 npm 发布 `i18n-lens-language-server`
 - Language Server 可通过 `--stdio` 启动
@@ -24,22 +24,30 @@
 - 支持能力：
   - Inlay Hints 行内显示默认语言翻译
   - Hover 查看 key 对应多语言翻译
-  - Diagnostics：全缺为 error，部分语言缺失为 warning，并校验 interpolation params
+  - Diagnostics：全缺为 error，部分语言缺失为 warning，校验 interpolation params，并对打开的 JSON 语言文件报告重复键 Warning
   - Completion 补全已有 i18n key
   - Definition 跳转到 locale 定义，多语言时返回每个语言的位置
   - Code Action：增删 interpolation params；在单文件及目录式 JSON locale 中安全创建缺失 key，支持多层目录布局与目标文件创建
-  - Extract / Inline：显式提取 Vue/HTML 模板原文到首选语言 JSON；把无参数翻译调用替换为所选语言的原文
+  - Extract / Inline：显式提取 Vue/HTML 模板原文到首选语言 JSON（中文自动生成无声调拼音 key）；把无参数翻译调用替换为所选语言的原文
+  - 按需自动翻译（opt-in）：通过 `workspace/executeCommand` + 后置版本化 `workspace/applyEdit` 支持 OpenAI 兼容接口（含本地 Ollama 免 Key）与 Google Cloud Translation v2，提供补齐缺失/空串（`Auto-translate`）与一键提取并翻译（`Extract & auto-translate`）
   - References：从源码或 JSON/TS locale 定义查引用，隔离独立子包并包含尚未落盘的打开源码
-  - 编辑安全：读取未保存 locale，版本化最小编辑，拒绝歧义 JSON 路径及目录路由
-- 项目配置 `.zed/i18nlensrc.json`（`defaultLocale` / `localeDirs` / `inlayHints` / `rawTextDiagnostics` / `detection` / `packages`），支持 monorepo `packages` 多上下文
-- 自动化验证：`npm test`（纯函数 + 真实 stdio LSP 回归，249 项）
-- Zed extension 编译验证：`cargo check --target wasm32-wasip1`
+  - 编辑安全：读取未保存 locale，版本化最小编辑，按写入路径精准判重（拒绝目标路径及祖先重复键，放行无关重复键并给诊断），拒绝歧义目录路由
+- 统一推荐通过 Zed `lsp.i18n-lens.settings` 配置（支持 monorepo `packages` 多上下文），兼容旧版 `.zed/i18nlensrc.json`；敏感 `translation.*` 配置严格限定仅从用户级 Zed 设置生效
+- 自动化验证：`npm test`（纯函数 + 真实 stdio LSP 回归，269 项）+ `cargo test --locked`（2 项）
+- Zed extension 编译验证：`cargo check --locked --target wasm32-wasip1`
 
 ---
 
 ## 已完成
 
 按版本倒序，只列结果，细节见 `CHANGELOG.md`。
+
+### v0.17.0: 按需自动翻译、中文拼音提取与文档重构
+
+- 新增 opt-in 自动翻译（`translation.enabled: false` 默认关闭），支持 OpenAI 兼容接口（含本地 Ollama 免 Key）与 Google Cloud Translation v2 官方接口，提供 `Auto-translate`（支持空串 `""` 与 0 诊断双端触发）和 `Extract & auto-translate`（跨语言冲突避让）
+- 落地双层信任隔离（工作区 `.zed/settings.json` 污点检测 Fail-Closed、仅用户级设置允许敏感字段、`src/lib.rs` 环境变量前缀白名单与代理透传、`OPENAI_API_KEY` 仅限官方域名）、网络护栏（`redirect: "error"` / 超时 / 1 MiB 上限 / 密钥脱敏）与后置版本/源文案漂移校验
+- Vue/HTML 提取中文文案改用 `pinyin-pro` 生成无声调拼音 key；写入判重收窄至目标路径及祖先对象，同时为打开的 JSON 语言文件提供重复键 Warning 诊断
+- 新增纯矢量几何 SVG 图标（`assets/icon.svg`）、精简重构 `README.md` 并补充中文文档 `README.zh-CN.md`；测试扩至 269 项 JS + 2 项 Rust
 
 ### v0.16.1: 只读 JSON 定位兼容无关重复键
 
@@ -231,7 +239,7 @@ Zed 手动验证：
 ## 不做事项
 
 - 复杂 WebView UI
-- 自动机器翻译或调用外部 LLM/API
+- 后台静默自动翻译（翻译仅支持用户显式 opt-in 触发的 Code Action）
 - 大规模自动重构
 - 执行用户 locale `.ts` 文件代码
 - 一次性支持所有 i18n 框架

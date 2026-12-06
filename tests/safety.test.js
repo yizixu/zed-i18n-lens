@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractI18nKeys, getCompletionPrefix, getDiagnostics, findCodeKeyRanges, getInlayHints, findJsonKeyLocation, insertNestedJsonKey, localeKeyAtPosition, findLocaleKeyTarget } from '../server/core.js';
+import { extractI18nKeys, getCompletionPrefix, getDiagnostics, getLocaleDuplicateDiagnostics, findCodeKeyRanges, getInlayHints, findJsonKeyLocation, insertNestedJsonKey, upsertNestedJsonKey, localeKeyAtPosition, findLocaleKeyTarget } from '../server/core.js';
 
 const prefix = (text) => getCompletionPrefix(text, { line: text.split('\n').length - 1, character: text.split('\n').at(-1).length });
 
@@ -82,11 +82,24 @@ test('JSON edits refuse scalar, null, array, duplicate and overlapping path conf
   assert.equal(findJsonKeyLocation('{"a.b":1,"a":{"b":2}}', 'a.b'), undefined);
 });
 
-test('read-only JSON lookup tolerates unrelated duplicate keys while writes still refuse them', () => {
+test('JSON lookup and local edits tolerate unrelated duplicate keys while refusing target-path duplicates and reporting diagnostics', () => {
   const text = '{\n  "Login": {\n    "login": "登录"\n  },\n  "dup": "first",\n  "dup": "second"\n}\n';
   assert.deepEqual(findJsonKeyLocation(text, 'Login.login'), { line: 2, character: 4 });
   assert.deepEqual(findJsonKeyLocation(text, 'dup'), { line: 5, character: 2 });
-  assert.equal(insertNestedJsonKey(text, 'Login.logout', '退出'), undefined);
+  // Local insertion into unrelated path succeeds without touching the unrelated duplicate keys.
+  const inserted = insertNestedJsonKey(text, 'Login.logout', '退出');
+  assert.ok(inserted);
+  assert.equal(JSON.parse(inserted).Login.logout, '退出');
+  assert.equal((inserted.match(/"dup":/g) || []).length, 2, 'unrelated duplicate lines remain untouched');
+  // Duplicate keys on the target path itself (or an ancestor) are strictly refused.
+  assert.equal(insertNestedJsonKey('{"Login":{"login":"1"},"Login":{"other":"2"}}', 'Login.logout', '退出'), undefined);
+  assert.equal(upsertNestedJsonKey('{"dup":"","dup":""}', 'dup', 'X', { overwriteEmptyString: true }), undefined);
+  // Duplicate-key diagnostics surface the issue clearly in open locale JSON files.
+  const dups = getLocaleDuplicateDiagnostics('/repo/zh-CN.json', text);
+  assert.equal(dups.length, 1);
+  assert.equal(dups[0].code, 'duplicate-key');
+  assert.equal(dups[0].range.start.line, 5);
+  assert.match(dups[0].message, /"dup".*line 5/);
   const locale = {
     path: '/repo/zh-CN.json', files: ['/repo/zh-CN.json'],
     flat: { 'Login.login': '登录', dup: 'second' },
@@ -118,4 +131,48 @@ test('JSON insertion preserves CRLF and does not follow inherited properties', (
   assert.equal(Object.hasOwn(parsed, '__proto__'), true);
   assert.deepEqual(parsed.__proto__, { label: 'Safe' });
   assert.equal(Object.hasOwn(Object.prototype, 'label'), false);
+});
+
+test('upsertNestedJsonKey replaces exact empty strings while protecting non-empty, whitespace and duplicate-key files', () => {
+  const nested = '{\r\n  "login": {\r\n    "remember": "",\r\n    "keep": "Keep",\r\n    "space": " "\r\n  }\r\n}\r\n';
+  const replaced = upsertNestedJsonKey(nested, 'login.remember', 'Remember password', { overwriteEmptyString: true });
+  assert.equal(replaced.replace(/\r\n/g, '').includes('\n'), false, 'preserves CRLF');
+  assert.deepEqual(JSON.parse(replaced), { login: { remember: 'Remember password', keep: 'Keep', space: ' ' } });
+
+  const dotted = '{\n  "ji-zhu-mi-ma": "",\n  "a.b": ""\n}\n';
+  assert.deepEqual(JSON.parse(upsertNestedJsonKey(dotted, 'ji-zhu-mi-ma', 'Remember password', { overwriteEmptyString: true })), { 'ji-zhu-mi-ma': 'Remember password', 'a.b': '' });
+  assert.deepEqual(JSON.parse(upsertNestedJsonKey(dotted, 'a.b', 'Filled', { overwriteEmptyString: true })), { 'ji-zhu-mi-ma': '', 'a.b': 'Filled' });
+
+  // Must refuse non-empty, single-space, non-string, default mode, collisions, and duplicate keys.
+  assert.equal(upsertNestedJsonKey(nested, 'login.remember', 'Remember password'), undefined);
+  assert.equal(upsertNestedJsonKey(nested, 'login.keep', 'Overwrite', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey(nested, 'login.space', 'Overwrite', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey('{"a": 0}', 'a', 'X', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey('{"a": null}', 'a', 'X', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey('{"a": {}}', 'a', 'X', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey('{"a.b": "", "a": {"b": ""}}', 'a.b', 'X', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey('{"target": "", "target": ""}', 'target', 'X', { overwriteEmptyString: true }), undefined);
+  assert.equal(upsertNestedJsonKey('{"a": {"b": ""}, "a": {"b": ""}}', 'a.b', 'X', { overwriteEmptyString: true }), undefined);
+  // Unrelated duplicate keys elsewhere do not block updating a unique empty target key.
+  const withUnrelatedDup = '{\n  "target": "",\n  "dup": "1",\n  "dup": "2"\n}\n';
+  const updatedWithDup = upsertNestedJsonKey(withUnrelatedDup, 'target', 'X', { overwriteEmptyString: true });
+  assert.ok(updatedWithDup);
+  assert.equal(JSON.parse(updatedWithDup).target, 'X');
+
+  // Inserts cleanly when key is missing.
+  const inserted = upsertNestedJsonKey('{\n  "keep": "Keep"\n}\n', 'login.remember', 'Remember', { overwriteEmptyString: true });
+  assert.deepEqual(JSON.parse(inserted), { keep: 'Keep', login: { remember: 'Remember' } });
+});
+
+test('localeKeyAtPosition supports opt-in line fallback for JSON value positions', () => {
+  const text = '{\n  "ji-zhu-mi-ma": "记住密码"\n}\n';
+  const locale = {
+    path: '/repo/zh-CN.json', files: ['/repo/zh-CN.json'],
+    flat: { 'ji-zhu-mi-ma': '记住密码' },
+    keyFiles: { 'ji-zhu-mi-ma': '/repo/zh-CN.json' },
+  };
+  const onValue = { line: 1, character: 20 };
+  assert.equal(localeKeyAtPosition(locale, locale.path, text, onValue), undefined);
+  assert.equal(localeKeyAtPosition(locale, locale.path, text, onValue, { allowLineFallback: true }), 'ji-zhu-mi-ma');
+  assert.equal(localeKeyAtPosition(locale, locale.path, text, { line: 0, character: 0 }, { allowLineFallback: true }), undefined);
 });

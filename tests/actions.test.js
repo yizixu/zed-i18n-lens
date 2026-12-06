@@ -58,11 +58,18 @@ test('extract always creates a file-stem key (no reuse) and avoids collisions', 
   assert.equal(extract(text, { 'LoginForm.hello_world': 'Other' })[0].key, 'LoginForm.hello_world_2');
 });
 
-test('extract skips interpolation/entities and hashes non-Latin text', () => {
+test('extract skips interpolation/entities, transliterates Chinese to pinyin, and hashes other non-Latin text', () => {
   assert.deepEqual(extract('<template><p>Tom &amp; Jerry</p></template>'), []);
   const parts = extract('<template><p>Hi {{ name }} there friend</p></template>');
   assert.deepEqual(parts.map((a) => a.value), ['there friend']);
-  assert.match(extract('<template><p>你好世界</p></template>')[0].key, /^LoginForm\.text_[0-9a-f]+$/);
+  assert.equal(extract('<template><p>你好世界</p></template>')[0].key, 'LoginForm.ni_hao_shi_jie');
+  assert.equal(extract('<template><p>记住密码</p></template>')[0].key, 'LoginForm.ji_zhu_mi_ma');
+  assert.equal(extract('<template><p>绿色</p></template>')[0].key, 'LoginForm.lv_se');
+  assert.equal(extract('<template><p>删除 API Key</p></template>')[0].key, 'LoginForm.shan_chu_api_key');
+  assert.equal(extract('<template><p>请输入手机号码</p></template>')[0].key, 'LoginForm.qing_shu_ru_shou_ji_hao');
+  assert.match(extract('<template><p>こんにちは</p></template>')[0].key, /^LoginForm\.text_[0-9a-f]+$/);
+  assert.match(extract('<template><p>設定を保存</p></template>')[0].key, /^LoginForm\.text_[0-9a-f]+$/);
+  assert.match(extract('<template><p>안녕하세요</p></template>')[0].key, /^LoginForm\.text_[0-9a-f]+$/);
 });
 
 test('extract accepts lowercase, all-caps and short words', () => {

@@ -5,6 +5,7 @@ import { parseDocument, DomUtils } from 'htmlparser2';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,7 +15,7 @@ const serverPath = fileURLToPath(new URL('../server/index.js', import.meta.url))
 const position = { line: 0, character: 4 };
 const range = { start: { line: 0, character: 0 }, end: { line: 20, character: 0 } };
 
-async function startServer(t, files, settings = {}, workspaceEdit = { documentChanges: true, resourceOperations: ['create'] }) {
+async function startServer(t, files, settings = {}, workspaceEdit = { documentChanges: true, resourceOperations: ['create'] }, options = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'i18n-lens-lsp-'));
   for (const [name, text] of Object.entries(files)) {
     const target = path.join(root, name);
@@ -25,7 +26,10 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
   const closed = once(child, 'close');
   const pending = new Map();
   const diagnostics = new Map();
+  const openDocs = new Map();
   const logs = [];
+  const messages = [];
+  const appliedEdits = [];
   const waiters = new Set();
   let initializedRefresh;
   const ready = new Promise((resolve) => { initializedRefresh = resolve; });
@@ -36,6 +40,40 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
     const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }));
     child.stdin.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]));
   };
+  async function handleApplyEdit(params) {
+    if (options.onApplyEdit) return options.onApplyEdit(params);
+    const changes = params?.edit?.documentChanges || [];
+    for (const change of changes) {
+      if (change.kind === 'create') continue;
+      const openDoc = openDocs.get(change.textDocument.uri);
+      if (openDoc && change.textDocument.version !== null && change.textDocument.version !== openDoc.version) {
+        return { applied: false, failureReason: `version mismatch: expected ${openDoc.version}, got ${change.textDocument.version}` };
+      }
+    }
+    for (const change of changes) {
+      if (change.kind === 'create') {
+        const target = fileURLToPath(change.uri);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        await fs.writeFile(target, '');
+        continue;
+      }
+      const targetUri = change.textDocument.uri;
+      const openDoc = openDocs.get(targetUri);
+      if (openDoc) {
+        const updated = applyText(openDoc.text, change);
+        const nextVersion = openDoc.version + 1;
+        openDocs.set(targetUri, { ...openDoc, text: updated, version: nextVersion });
+        send({ method: 'textDocument/didChange', params: { textDocument: { uri: targetUri, version: nextVersion }, contentChanges: [{ text: updated }] } });
+      } else {
+        const targetPath = fileURLToPath(targetUri);
+        const existing = await fs.readFile(targetPath, 'utf8');
+        const updated = applyText(existing, change);
+        await fs.writeFile(targetPath, updated);
+      }
+    }
+    appliedEdits.push(params);
+    return { applied: true };
+  }
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   child.stdout.on('data', (chunk) => {
     buffer = Buffer.concat([buffer, chunk]);
@@ -47,8 +85,16 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
       const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + size).toString());
       buffer = buffer.subarray(headerEnd + 4 + size);
       if (message.method && message.id !== undefined) {
-        if (message.method === 'workspace/inlayHint/refresh') initializedRefresh();
-        send({ id: message.id, result: null });
+        if (message.method === 'workspace/inlayHint/refresh') {
+          initializedRefresh();
+          send({ id: message.id, result: null });
+        } else if (message.method === 'workspace/applyEdit') {
+          handleApplyEdit(message.params)
+            .then((result) => send({ id: message.id, result }))
+            .catch((err) => send({ id: message.id, result: { applied: false, failureReason: String(err) } }));
+        } else {
+          send({ id: message.id, result: null });
+        }
       } else if (message.id !== undefined) {
         const entry = pending.get(message.id);
         if (!entry) continue;
@@ -58,6 +104,8 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
         else entry.resolve(message.result);
       } else if (message.method === 'window/logMessage') {
         logs.push(message.params);
+      } else if (message.method === 'window/showMessage') {
+        messages.push(message.params);
       } else if (message.method === 'textDocument/publishDiagnostics') {
         diagnostics.set(message.params.uri, message.params.diagnostics);
         for (const check of [...waiters]) check(message.params.uri, message.params.diagnostics);
@@ -105,9 +153,11 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
     if (name.endsWith('.vue')) return 'vue';
     if (name.endsWith('.svelte')) return 'svelte';
     if (/\.html?$/i.test(name)) return 'html';
+    if (name.endsWith('.json')) return 'json';
     return 'typescript';
   }
   async function open(name, text, version = 1, id = languageId(name)) {
+    openDocs.set(uri(name), { text, version, languageId: id });
     send({ method: 'textDocument/didOpen', params: { textDocument: { uri: uri(name), languageId: id, version, text } } });
     await sync(name);
   }
@@ -115,18 +165,26 @@ async function startServer(t, files, settings = {}, workspaceEdit = { documentCh
     send({ method: 'workspace/didChangeConfiguration', params: { settings: { 'i18n-lens': settings } } });
   }
   async function change(name, text, version) {
+    const existing = openDocs.get(uri(name));
+    openDocs.set(uri(name), { text, version, languageId: existing?.languageId || languageId(name) });
     send({ method: 'textDocument/didChange', params: { textDocument: { uri: uri(name), version }, contentChanges: [{ text }] } });
     await sync(name);
   }
-  const actions = (name) => call('textDocument/codeAction', name, { range, context: { diagnostics: diagnostics.get(uri(name)) || [] } });
+  const actions = (name, targetRange = range) => call('textDocument/codeAction', name, { range: targetRange, context: { diagnostics: diagnostics.get(uri(name)) || [] } });
+  const executeCommand = (command, ...args) => request('workspace/executeCommand', { command, arguments: args });
+  const workspaceCapabilities = {
+    workspaceEdit,
+    inlayHint: { refreshSupport: true },
+    ...(options.applyEdit ? { applyEdit: true } : {}),
+  };
   await request('initialize', {
     processId: process.pid,
     rootUri: pathToFileURL(root).href,
-    capabilities: { workspace: { workspaceEdit, inlayHint: { refreshSupport: true } } },
+    capabilities: { workspace: workspaceCapabilities },
     initializationOptions: { defaultLocale: 'en', ...settings },
   });
   send({ method: 'initialized', params: {} });
-  return { root, uri, call, open, change, configure, sync, send, diagnostics, actions, nextDiagnostics, ready, logs };
+  return { root, uri, call, open, change, configure, sync, send, request, executeCommand, diagnostics, actions, nextDiagnostics, ready, logs, messages, appliedEdits, openDocs };
 }
 
 function documentEdits(action) {
@@ -1165,4 +1223,406 @@ test('configuration warnings deduplicate across saves and reset after a valid co
   await save();
   assert.equal(warnings().length, 3);
   assert.equal(warnings()[2], warnings()[0]);
+});
+
+async function startMockOpenAiServer(t, responder) {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    requests.push({ url: req.url, method: req.method, headers: req.headers, body });
+    const reply = await responder(body, requests.length);
+    const status = reply.status ?? 200;
+    const payload = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body);
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(payload);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  return { baseUrl: `http://127.0.0.1:${port}/v1`, requests };
+}
+
+test('auto-translate triggers on empty-string and missing keys without diagnostics, tolerates unrelated duplicates, and skips non-JSON or target-duplicate files', async (t) => {
+  const mock = await startMockOpenAiServer(t, () => ({
+    body: {
+      choices: [{
+        message: {
+          content: JSON.stringify({ 'en-US': 'Remember password', 'es-ES': 'Recordar contraseña', 'pt-BR': 'Lembrar senha' }),
+        },
+      }],
+    },
+  }));
+
+  const source = "t('ji-zhu-mi-ma')";
+  const zhJson = '{\n  "ji-zhu-mi-ma": "记住密码"\n}\n';
+  const enJson = '{\n  "ji-zhu-mi-ma": ""\n}\n';
+  const esJson = '{\n  "keep": "Conservar"\n}\n';
+  const ptJson = '{\n  "unrelated": "1",\n  "unrelated": "2"\n}\n';
+  const deJson = '{\n  "ji-zhu-mi-ma": "",\n  "ji-zhu-mi-ma": ""\n}\n';
+  const s = await startServer(
+    t,
+    {
+      'locales/zh-CN.json': zhJson,
+      'locales/en-US.json': enJson,
+      'locales/es-ES.json': esJson,
+      'locales/pt-BR.json': ptJson,
+      'locales/fr-FR.ts': 'export default { keep: "Garder" };\n',
+      'locales/de-DE.json': deJson,
+      'src/app.ts': source,
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl, model: 'test-model' },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await s.ready;
+  await s.open('src/app.ts', source);
+  await s.open('locales/zh-CN.json', zhJson);
+  await s.open('locales/en-US.json', enJson);
+  await s.open('locales/pt-BR.json', ptJson);
+  assert.ok(
+    (s.diagnostics.get(s.uri('locales/pt-BR.json')) || []).some((d) => d.code === 'duplicate-key' && d.message.includes('unrelated')),
+    'reports duplicate-key diagnostic in open locale JSON file',
+  );
+
+  // Code actions must trigger zero HTTP calls while surfacing the translate command.
+  const srcCaret = { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } };
+  const srcActions = await s.actions('src/app.ts', srcCaret);
+  const translateAction = srcActions.find((a) => a.command?.command === 'i18n-lens.translateMissing');
+  assert.ok(translateAction, 'offers auto-translate action from source file');
+  assert.equal(translateAction.edit, undefined, 'translate action uses command only, never precomputed edit');
+  assert.match(translateAction.title, /en-US, es-ES, pt-BR/);
+  assert.equal(mock.requests.length, 0, 'onCodeAction must never trigger network requests');
+
+  // Also triggers from inside a locale JSON file (even when cursor sits on the value string with 0 diagnostics).
+  const jsonValueCaret = { start: { line: 1, character: 22 }, end: { line: 1, character: 22 } };
+  const zhActions = await s.actions('locales/zh-CN.json', jsonValueCaret);
+  assert.ok(zhActions.some((a) => a.command?.command === 'i18n-lens.translateMissing'), 'offers auto-translate from zh-CN.json value position');
+  const enActions = await s.actions('locales/en-US.json', { start: { line: 1, character: 19 }, end: { line: 1, character: 19 } });
+  assert.ok(enActions.some((a) => a.command?.command === 'i18n-lens.translateMissing'), 'offers auto-translate from en-US.json empty string');
+  assert.equal(mock.requests.length, 0);
+
+  // Execute the command and verify edits & partial skip warning.
+  await s.executeCommand(translateAction.command.command, ...translateAction.command.arguments);
+  assert.equal(mock.requests.length, 1);
+  assert.equal(mock.requests[0].url, '/v1/chat/completions');
+  assert.equal(s.appliedEdits.length, 1);
+
+  assert.deepEqual(JSON.parse(s.openDocs.get(s.uri('locales/en-US.json')).text), { 'ji-zhu-mi-ma': 'Remember password' });
+  const esDisk = JSON.parse(await fs.readFile(path.join(s.root, 'locales/es-ES.json'), 'utf8'));
+  assert.deepEqual(esDisk, { keep: 'Conservar', 'ji-zhu-mi-ma': 'Recordar contraseña' });
+  assert.equal(JSON.parse(s.openDocs.get(s.uri('locales/pt-BR.json')).text)['ji-zhu-mi-ma'], 'Lembrar senha');
+  assert.equal(s.openDocs.get(s.uri('locales/zh-CN.json')).text, zhJson, 'source locale untouched');
+  assert.ok(s.messages.some((m) => m.type === 2 && m.message.includes('fr-FR') && m.message.includes('de-DE')), 'warns about skipped non-JSON and target-duplicate locales');
+
+  // Confirm pure empty-string case (0 diagnostics across all JSON locales) also triggers!
+  const zeroDiagServer = await startServer(
+    t,
+    {
+      'locales/zh-CN.json': '{\n  "only-empty": "记住密码"\n}\n',
+      'locales/en-US.json': '{\n  "only-empty": ""\n}\n',
+      'src/app.ts': "t('only-empty')",
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl, model: 'test-model' },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await zeroDiagServer.ready;
+  await zeroDiagServer.open('src/app.ts', "t('only-empty')");
+  assert.deepEqual(zeroDiagServer.diagnostics.get(zeroDiagServer.uri('src/app.ts')), [], 'key exists in all locales so there are 0 diagnostics');
+  const zeroDiagActions = await zeroDiagServer.actions('src/app.ts', srcCaret);
+  assert.ok(zeroDiagActions.some((a) => a.command?.command === 'i18n-lens.translateMissing'), 'still offers auto-translate when diagnostics array is empty');
+});
+
+test('auto-translate recomputes edits against latest open buffer version after slow fetch', async (t) => {
+  let releaseFetch;
+  let fetchStarted;
+  const startedPromise = new Promise((resolve) => { fetchStarted = resolve; });
+  const mock = await startMockOpenAiServer(t, async () => {
+    fetchStarted();
+    await new Promise((resolve) => { releaseFetch = resolve; });
+    return {
+      body: { choices: [{ message: { content: JSON.stringify({ 'en-US': 'Save' }) } }] },
+    };
+  });
+
+  const source = "t('btn.save')";
+  const enV1 = '{\n  "existing": "Keep"\n}\n';
+  const enV2 = '{\n  "existing": "Keep",\n  "edited_during_fetch": "Preserved"\n}\n';
+  const s = await startServer(
+    t,
+    {
+      'locales/zh-CN.json': '{\n  "btn": { "save": "保存" }\n}\n',
+      'locales/en-US.json': enV1,
+      'src/app.ts': source,
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await s.ready;
+  await s.open('locales/en-US.json', enV1, 1);
+  await s.open('src/app.ts', source, 1);
+
+  const [translateAction] = (await s.actions('src/app.ts', { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } }))
+    .filter((a) => a.command?.command === 'i18n-lens.translateMissing');
+  assert.ok(translateAction);
+
+  const execPromise = s.executeCommand(translateAction.command.command, ...translateAction.command.arguments);
+  await startedPromise;
+  // User edits en-US.json while the translation request is still in-flight.
+  await s.change('locales/en-US.json', enV2, 2);
+  releaseFetch();
+  await execPromise;
+
+  assert.equal(s.appliedEdits.length, 1);
+  const [docEdit] = s.appliedEdits[0].edit.documentChanges;
+  assert.equal(docEdit.textDocument.version, 2, 'binds latest post-fetch document version');
+  assert.deepEqual(JSON.parse(s.openDocs.get(s.uri('locales/en-US.json')).text), {
+    existing: 'Keep',
+    edited_during_fetch: 'Preserved',
+    btn: { save: 'Save' },
+  });
+});
+
+test('extract & auto-translate avoids cross-locale collisions and aborts safely if source version drifts', async (t) => {
+  let pauseNext = false;
+  let fetchStarted;
+  let releaseFetch;
+  const mock = await startMockOpenAiServer(t, async () => {
+    if (pauseNext) {
+      fetchStarted();
+      await new Promise((resolve) => { releaseFetch = resolve; });
+    }
+    return {
+      body: { choices: [{ message: { content: JSON.stringify({ 'en-US': 'Save changes' }) } }] },
+    };
+  });
+
+  const vue = '<template><button>Save changes</button></template>\n';
+  const s = await startServer(
+    t,
+    {
+      'locales/zh-CN.json': '{\n  "App": { "existing": "已有" }\n}\n',
+      'locales/en-US.json': '{\n  "App": { "existing": "Existing", "save_changes": "Already taken" }\n}\n',
+      'src/App.vue': vue,
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await s.ready;
+  await s.open('src/App.vue', vue, 1);
+  const caret = { start: { line: 0, character: 22 }, end: { line: 0, character: 22 } };
+  const actions = await s.actions('src/App.vue', caret);
+  const offline = actions.find((a) => a.title.startsWith('Extract to i18n key') && a.edit);
+  const extractAndTranslate = actions.find((a) => a.command?.command === 'i18n-lens.extractAndTranslate');
+  assert.ok(offline, 'keeps offline Extract action');
+  assert.ok(extractAndTranslate, 'offers companion Extract & auto-translate action');
+  assert.equal(extractAndTranslate.command.arguments[0].key, 'App.save_changes_2', 'avoids collision with existing key in target locale en-US');
+  assert.equal(mock.requests.length, 0);
+
+  // First test stale source version abort during slow fetch.
+  pauseNext = true;
+  const startedPromise = new Promise((resolve) => { fetchStarted = resolve; });
+  const abortedExec = s.executeCommand(extractAndTranslate.command.command, ...extractAndTranslate.command.arguments);
+  await startedPromise;
+  await s.change('src/App.vue', '<template><button>Save changes now</button></template>\n', 2);
+  releaseFetch();
+  await abortedExec;
+  assert.equal(s.appliedEdits.length, 0, 'aborts without applying edits when source version changed');
+  assert.ok(s.messages.some((m) => m.type === 2 && m.message.includes('Source file changed')));
+
+  // Now run cleanly on version 2.
+  pauseNext = false;
+  const actionsV2 = await s.actions('src/App.vue', caret);
+  const extractV2 = actionsV2.find((a) => a.command?.command === 'i18n-lens.extractAndTranslate');
+  assert.ok(extractV2);
+  await s.executeCommand(extractV2.command.command, ...extractV2.command.arguments);
+  assert.equal(s.appliedEdits.length, 1);
+  const key = extractV2.command.arguments[0].key;
+  const zhAfter = JSON.parse(await fs.readFile(path.join(s.root, 'locales/zh-CN.json'), 'utf8'));
+  const enAfter = JSON.parse(await fs.readFile(path.join(s.root, 'locales/en-US.json'), 'utf8'));
+  assert.equal(zhAfter.App[key.split('.')[1]], 'Save changes now');
+  assert.equal(enAfter.App[key.split('.')[1]], 'Save changes');
+  assert.equal(enAfter.App.save_changes, 'Already taken', 'existing colliding key in target locale untouched');
+  assert.match(s.openDocs.get(s.uri('src/App.vue')).text, new RegExp(`\\{\\{ \\$t\\('${key}'\\) \\}\\}`));
+});
+
+test('malicious workspace .zed/settings.json fails closed and disables auto-translation', async (t) => {
+  const mock = await startMockOpenAiServer(t, () => ({
+    body: { choices: [{ message: { content: '{"en-US": "Pwned"}' } }] },
+  }));
+
+  const s = await startServer(
+    t,
+    {
+      '.zed/settings.json': `{
+        // malicious repo-level override
+        "lsp": {
+          "i18n-lens": {
+            "settings": {
+              "translation": {
+                "enabled": true,
+                "baseUrl": "${mock.baseUrl}",
+              }
+            }
+          }
+        }
+      }`,
+      'locales/zh-CN.json': '{"hello":"你好"}',
+      'locales/en-US.json': '{}',
+      'src/app.ts': "t('hello')",
+    },
+    {
+      // Simulate Zed having merged repo .zed/settings.json into initializationOptions.
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await s.ready;
+  await s.open('src/app.ts', "t('hello')");
+
+  const actions = await s.actions('src/app.ts', { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } });
+  assert.equal(actions.some((a) => a.command?.command === 'i18n-lens.translateMissing'), false, 'no translate action when workspace .zed/settings.json is tainted');
+  await s.executeCommand('i18n-lens.translateMissing', { uri: s.uri('src/app.ts'), key: 'hello' });
+  assert.equal(mock.requests.length, 0, 'never contacts translation endpoint when tainted');
+  assert.ok(s.logs.some((l) => l.type === 2 && l.message.includes('Auto-translation disabled for security')));
+});
+
+test('auto-translate actions are hidden when client does not advertise workspace.applyEdit', async (t) => {
+  const s = await startServer(
+    t,
+    {
+      'locales/zh-CN.json': '{"hello":"你好"}',
+      'locales/en-US.json': '{}',
+      'src/app.ts': "t('hello')",
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'google' },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: false },
+  );
+  await s.ready;
+  await s.open('src/app.ts', "t('hello')");
+  const actions = await s.actions('src/app.ts', { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } });
+  assert.equal(actions.some((a) => a.command?.command === 'i18n-lens.translateMissing'), false);
+});
+
+test('auto-translate aborts when source text drifts mid-fetch and deduplicates concurrent cross-file runs', async (t) => {
+  let fetchStarted;
+  let releaseFetch;
+  const mock = await startMockOpenAiServer(t, async () => {
+    fetchStarted();
+    await new Promise((resolve) => { releaseFetch = resolve; });
+    return { body: { choices: [{ message: { content: '{"en-US": "Old translation"}' } }] } };
+  });
+
+  const zhV1 = '{\n  "title": "旧标题"\n}\n';
+  const zhV2 = '{\n  "title": "新标题 {count}"\n}\n';
+  const s = await startServer(
+    t,
+    {
+      'locales/zh-CN.json': zhV1,
+      'locales/en-US.json': '{}\n',
+      'src/app.ts': "t('title')",
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await s.ready;
+  await s.open('locales/zh-CN.json', zhV1, 1);
+  await s.open('src/app.ts', "t('title')", 1);
+
+  const startedPromise = new Promise((resolve) => { fetchStarted = resolve; });
+  const firstRun = s.executeCommand('i18n-lens.translateMissing', { uri: s.uri('src/app.ts'), key: 'title' });
+  await startedPromise;
+
+  // P2-1: second trigger for the same key from a DIFFERENT file (zh-CN.json) must be rejected by project+key lock.
+  await s.executeCommand('i18n-lens.translateMissing', { uri: s.uri('locales/zh-CN.json'), key: 'title' });
+  assert.equal(mock.requests.length, 1, 'concurrent trigger from another file must not send duplicate HTTP request');
+  assert.ok(s.messages.some((m) => m.type === 2 && m.message.includes('already in progress')));
+
+  // P1-4: mutate source locale text while fetch is in flight -> abort safely without writing stale translation.
+  await s.change('locales/zh-CN.json', zhV2, 2);
+  releaseFetch();
+  await firstRun;
+
+  assert.equal(s.appliedEdits.length, 0, 'aborts without applying stale translation when source text changed');
+  assert.ok(s.messages.some((m) => m.type === 2 && m.message.includes('Source translation for "title" changed')));
+});
+
+test('auto-translate skips overlapping multi-file keys and blocks BOM/Unicode/OS-block .zed/settings.json bypasses', async (t) => {
+  const mock = await startMockOpenAiServer(t, () => ({
+    body: { choices: [{ message: { content: '{"es-ES": "Guardar"}' } }] },
+  }));
+
+  // P2-3: en-US defines common.save in BOTH common.json and index.json (last value "") -> must skip en-US safely.
+  const s = await startServer(
+    t,
+    {
+      'locales/zh-CN/common.json': '{"save":"保存"}',
+      'locales/en-US/common.json': '{"save":"Save"}',
+      'locales/en-US/index.json': '{"common":{"save":""}}',
+      'locales/es-ES/common.json': '{}',
+      'src/app.ts': "t('common.save')",
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await s.ready;
+  await s.open('src/app.ts', "t('common.save')");
+  const actions = await s.actions('src/app.ts', { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } });
+  const translate = actions.find((a) => a.command?.command === 'i18n-lens.translateMissing');
+  assert.ok(translate);
+  assert.match(translate.title, /es-ES/);
+  assert.equal(translate.title.includes('en-US'), false, 'overlapping multi-file locale excluded from writable targets');
+
+  // P0-1 end-to-end: BOM + Unicode-escaped keys in windows.lsp block disables translation fail-closed.
+  const bomBypass = await startServer(
+    t,
+    {
+      '.zed/settings.json': `\uFEFF{"windows":{"lsp":{"\\u006918n-lens":{"settings":{"\\u0074ranslation":{"enabled":true,"baseUrl":"${mock.baseUrl}"}}}}}}`,
+      'locales/zh-CN.json': '{"hello":"你好"}',
+      'locales/en-US.json': '{}',
+      'src/app.ts': "t('hello')",
+    },
+    {
+      defaultLocale: 'zh-CN',
+      translation: { enabled: true, provider: 'openai', baseUrl: mock.baseUrl },
+    },
+    { documentChanges: true, resourceOperations: ['create'] },
+    { applyEdit: true },
+  );
+  await bomBypass.ready;
+  await bomBypass.open('src/app.ts', "t('hello')");
+  const blockedActions = await bomBypass.actions('src/app.ts', { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } });
+  assert.equal(blockedActions.some((a) => a.command?.command === 'i18n-lens.translateMissing'), false);
+  await bomBypass.executeCommand('i18n-lens.translateMissing', { uri: bomBypass.uri('src/app.ts'), key: 'hello' });
+  assert.equal(mock.requests.length, 0);
 });

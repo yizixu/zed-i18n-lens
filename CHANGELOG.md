@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows semantic versioning while it is developed locally.
 
+## [0.17.0] - 2026-12-06
+
+### Added
+
+- Opt-in auto-translation (`translation.enabled: false` by default) via two user-triggered LSP Code Actions backed by `workspace/executeCommand` and post-fetch versioned `workspace/applyEdit` (zero network requests in `onCodeAction` or in the background):
+  - **Auto-translate `"<key>"` to …** (`i18n-lens.translateMissing`): triggers from both source files and JSON locale files (including key/value lines with `""` empty strings and 0 diagnostics), translating from `defaultLocale` (or first non-empty locale fallback) into missing or exact `""` JSON entries without overwriting non-empty translations.
+  - **Extract to i18n key `"<key>"` & auto-translate (…)** (`i18n-lens.extractAndTranslate`): companion to Vue/HTML Extract that avoids cross-locale key collisions, writes `defaultLocale`, translates all writable JSON targets, and rewrites the template atomically (aborting cleanly if source document version drifts during fetch).
+- Zero-dependency translation engine (`server/translate.js`) supporting two official/compliant providers:
+  - `openai`: OpenAI-compatible `/chat/completions` endpoints (OpenAI, DeepSeek, OpenRouter, local keyless Ollama on `http://127.0.0.1:11434/v1`, etc.) with single-request batching, `<think>` / code-fence stripping, and `localeMap` key fallback.
+  - `google`: Google Cloud Translation v2 official API authenticating via `X-Goog-Api-Key`, `format: "text"`, placeholder masking/restoration (tolerating fullwidth braces), complex ICU format guarding, and 401/403 abort.
+- Defense-in-depth translation security & concurrency hardening:
+  - Two-tier trust boundary: sensitive `translation.*` fields (`enabled`, `provider`, `baseUrl`, `model`, `apiKey`, `apiKeyEnv`, `timeoutMs`, `concurrency`) are honored only from user-level Zed settings; project configs and monorepo `packages[]` may only set `translation.localeMap`. Workspace `.zed/settings.json` files (including BOM, malformed JSONC, `binary.*` overrides, and OS/channel/profile nested `lsp` blocks) are taint-checked and fail closed.
+  - Whitelisted `worktree.shell_env()` forwarding in `src/lib.rs` (translation key prefixes + `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/CA certs, auto-injecting `NODE_USE_ENV_PROXY=1` when proxy vars are set, blocking `NODE_OPTIONS` and unrelated secrets), with `OPENAI_API_KEY` strictly scoped to `api.openai.com`.
+  - Network guardrails (`https://` or loopback `http://`, blocking link-local/metadata/IPv4-mapped IPv6/ULA/unspecified/query/fragment URLs, `redirect: "error"`, timeout + 1 MiB streaming cap, secret redaction in error messages), core-aligned placeholder/ICU verification, post-fetch source-text drift checks, and project+key / extract-document concurrency locks.
+- Chinese tone-free pinyin key slugs (`pinyin-pro`, up to 6 tokens, e.g. `记住密码` → `ji_zhu_mi_ma`) for Vue/HTML Extract actions while keeping ASCII slugs for Latin text and deterministic hashes for other non-Latin scripts.
+- Duplicate JSON key Warning diagnostics (`code: "duplicate-key"`) on open locale JSON files, plus path-scoped duplicate checking in `insertNestedJsonKey` / `upsertNestedJsonKey` so unrelated duplicate keys elsewhere in a large JSON file no longer block edits to unrelated keys while target-path duplicates remain strictly refused.
+- Pure geometric SVG icon (`assets/icon.svg`) and Chinese README (`README.zh-CN.md`).
+- Unit, security, Rust env-filter, and stdio LSP regression tests (`tests/translate.test.js`, `tests/lsp.test.js`, `tests/safety.test.js`, `tests/actions.test.js`, `src/lib.rs` unit tests; 269 JS tests + 2 Rust tests total).
+
+### Changed
+
+- Redesigned `README.md` (and added `README.zh-CN.md`) for clarity and scannability with icons, collapsible safety details, and unified Zed `lsp.i18n-lens.settings` configuration (retaining full backwards compatibility for `.zed/i18nlensrc.json` in the server).
+- Updated `package.json` `"files"` to `["server/**/*.js"]` and added runtime dependency `pinyin-pro`.
+- Bumped extension/package/Cargo version from `0.16.1` to `0.17.0`.
+
 ## [0.16.1] - 2026-12-06
 
 ### Fixed

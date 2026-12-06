@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { createConnection, TextDocuments, ProposedFeatures, TextDocumentSyncKind, MarkupKind, CodeActionKind, TextDocumentEdit, CreateFile, ResourceOperationKind } from 'vscode-languageserver/node.js';
+import { createConnection, TextDocuments, ProposedFeatures, TextDocumentSyncKind, MarkupKind, CodeActionKind, Command, TextDocumentEdit, CreateFile, ResourceOperationKind, ShowMessageNotification, MessageType } from 'vscode-languageserver/node.js';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import {
   flattenLocale,
@@ -10,8 +10,10 @@ import {
   getDiagnostics,
   getRawTextDiagnostics,
   getLocaleParamDiagnostics,
+  getLocaleDuplicateDiagnostics,
   getParamCodeActions,
   insertNestedJsonKey,
+  upsertNestedJsonKey,
   getCompletions,
   getCompletionContext,
   keyAtPosition,
@@ -23,7 +25,10 @@ import {
   normalizeI18nLensConfig,
   mergeI18nLensConfig,
   resolveConfigPath,
+  resolveZedSettingsPath,
+  detectWorkspaceZedSettingsTaint,
   CONFIG_RELATIVE_PATH,
+  ZED_SETTINGS_RELATIVE_PATH,
   didWatchedFileChange,
   collectLocaleWatchPaths,
   resolveProjectContext,
@@ -31,38 +36,69 @@ import {
   resolvePreferredLocale,
   getInlineCodeActions,
 } from './core.js';
+import { translateBatch, sanitizeErrorMessage } from './translate.js';
+
+const COMMAND_TRANSLATE_MISSING = 'i18n-lens.translateMissing';
+const COMMAND_EXTRACT_AND_TRANSLATE = 'i18n-lens.extractAndTranslate';
 
 const connection = createConnection(ProposedFeatures.all);
 const documents = new TextDocuments(TextDocument);
 let workspaceRoot = process.cwd();
+let workspaceRoots = [workspaceRoot];
 let zedSettingsConfig = {};
 let config = normalizeI18nLensConfig();
 let watchedConfigPath;
+const watchedZedSettingsPaths = new Set();
 const watchedLocalePaths = new Set();
 let reloadTimer;
 let configMtimeMs;
+let zedSettingsMtimeSignature = '';
 let lastLoggedConfigWarnings = '';
 let localeCacheByContext = new Map();
+const inFlightCommands = new Set();
 // Whether the client can apply WorkspaceEdit.documentChanges / CreateFile.
 // Without documentChanges there is no versioned-edit support, so multi-file
 // quick fixes are not offered at all rather than applied unsafely.
 let clientSupportsDocumentChanges = false;
 let clientSupportsCreateFile = false;
+let clientSupportsApplyEdit = false;
+let clientSupportsWorkDoneProgress = false;
 const configWatchIntervalMs = 1000;
 const localeWatchIntervalMs = 1000;
 const reloadDebounceMs = 100;
 
 connection.onInitialize((params) => {
-  workspaceRoot = params.workspaceFolders?.[0]?.uri ? fileURLToPath(params.workspaceFolders[0].uri) : (params.rootUri ? fileURLToPath(params.rootUri) : process.cwd());
+  const folderRoots = (params.workspaceFolders || [])
+    .map((folder) => { try { return fileURLToPath(folder.uri); } catch { return undefined; } })
+    .filter(Boolean);
+  workspaceRoot = folderRoots[0] || (params.rootUri ? fileURLToPath(params.rootUri) : process.cwd());
+  workspaceRoots = [...new Set([workspaceRoot, ...folderRoots].map((dir) => path.resolve(dir)))];
   zedSettingsConfig = normalizeIncomingSettings(params.initializationOptions);
   const editCaps = params.capabilities?.workspace?.workspaceEdit;
   clientSupportsDocumentChanges = editCaps?.documentChanges === true;
   clientSupportsCreateFile = clientSupportsDocumentChanges
     && Array.isArray(editCaps?.resourceOperations)
     && editCaps.resourceOperations.includes(ResourceOperationKind.Create);
+  // Gate command-based translations on workspace.applyEdit (boolean in LSP 3.17),
+  // never on workspace.executeCommand (which is an object capability).
+  clientSupportsApplyEdit = params.capabilities?.workspace?.applyEdit === true && clientSupportsDocumentChanges;
+  clientSupportsWorkDoneProgress = params.capabilities?.window?.workDoneProgress === true;
   loadConfig();
   watchConfigFile();
-  return { capabilities: { textDocumentSync: TextDocumentSyncKind.Incremental, hoverProvider: true, completionProvider: { triggerCharacters: ['.', '"', "'", '`'] }, definitionProvider: true, referencesProvider: true, inlayHintProvider: true, codeActionProvider: true } };
+  return {
+    capabilities: {
+      textDocumentSync: TextDocumentSyncKind.Incremental,
+      hoverProvider: true,
+      completionProvider: { triggerCharacters: ['.', '"', "'", '`'] },
+      definitionProvider: true,
+      referencesProvider: true,
+      inlayHintProvider: true,
+      codeActionProvider: true,
+      executeCommandProvider: {
+        commands: [COMMAND_TRANSLATE_MISSING, COMMAND_EXTRACT_AND_TRANSLATE],
+      },
+    },
+  };
 });
 
 connection.onInitialized(() => {
@@ -189,6 +225,10 @@ connection.onCodeAction((params) => {
     }
   }
   actions.push(...getCreateKeyActions(diagnostics, context));
+  if (clientSupportsApplyEdit && doc && context.config.translation?.enabled) {
+    try { actions.push(...getTranslateMissingActions(doc, params, diagnostics, context)); }
+    catch (error) { connection.console.error(`Translate action failed for ${doc.uri}: ${error.message}`); }
+  }
   if (clientSupportsDocumentChanges && doc && !isLocaleFileUri(doc.uri)) {
     // A refactor failure must not discard existing quick fixes or its sibling action.
     try { actions.push(...getExtractActions(doc, params, diagnostics, context)); }
@@ -197,6 +237,40 @@ connection.onCodeAction((params) => {
     catch (error) { connection.console.error(`Inline failed for ${doc.uri}: ${error.message}`); }
   }
   return actions;
+});
+
+connection.onExecuteCommand(async (params) => {
+  const command = params?.command;
+  const args = params?.arguments?.[0];
+  if (command !== COMMAND_TRANSLATE_MISSING && command !== COMMAND_EXTRACT_AND_TRANSLATE) return;
+  if (!args || typeof args !== 'object') return;
+  let context;
+  try {
+    context = args.uri ? getProjectContext(args.uri) : { root: workspaceRoot };
+  } catch {
+    return;
+  }
+  const locks = [`key:${context.root}\0${args.key || ''}`];
+  if (command === COMMAND_EXTRACT_AND_TRANSLATE && args.uri) {
+    locks.push(`extract:${args.uri}`);
+  }
+  if (locks.some((lock) => inFlightCommands.has(lock))) {
+    showWarning(`Auto-translation for "${args.key || ''}" is already in progress.`);
+    return;
+  }
+  for (const lock of locks) inFlightCommands.add(lock);
+  try {
+    if (command === COMMAND_TRANSLATE_MISSING) {
+      await executeTranslateMissing(args);
+    } else if (command === COMMAND_EXTRACT_AND_TRANSLATE) {
+      await executeExtractAndTranslate(args);
+    }
+  } catch (error) {
+    const safe = sanitizeErrorMessage(error?.message || error);
+    showError(`Auto-translation failed: ${safe}`);
+  } finally {
+    for (const lock of locks) inFlightCommands.delete(lock);
+  }
 });
 
 function getCreateKeyActions(diagnostics, context) {
@@ -229,6 +303,435 @@ function getCreateKeyActions(diagnostics, context) {
   return actions;
 }
 
+function formatLocaleTargetLabel(names) {
+  return names.length <= 4 ? names.join(', ') : `${names.length} locale(s)`;
+}
+
+function findLocaleName(locales, targetLocale) {
+  for (const [name, locale] of Object.entries(locales || {})) {
+    if (locale === targetLocale) return name;
+  }
+  return undefined;
+}
+
+function getOrderedLocaleNames(locales, defaultLocale) {
+  const names = Object.keys(locales || {}).sort();
+  const preferred = resolvePreferredLocale(locales, defaultLocale);
+  const preferredName = findLocaleName(locales, preferred);
+  if (!preferredName) return names;
+  return [preferredName, ...names.filter((name) => name !== preferredName)];
+}
+
+function resolveTranslationSource(key, locales, defaultLocale) {
+  for (const name of getOrderedLocaleNames(locales, defaultLocale)) {
+    const val = locales[name]?.flat?.[key];
+    if (typeof val === 'string' && val.trim()) {
+      return { localeName: name, text: val };
+    }
+  }
+  return undefined;
+}
+
+function planKeyUpsert(key, locale, locales, localeTexts, value) {
+  if (!locale) return { plan: undefined, reason: 'locale not found' };
+  if (Object.hasOwn(locale.flat, key)) {
+    if (locale.flat[key] !== '') return { plan: undefined, reason: 'already translated' };
+    if (locale.overlappingKeys?.has(key)) {
+      return { plan: undefined, reason: 'ambiguous overlapping locale files' };
+    }
+    if ((locale.directories?.length || 0) > 1 || (locale.directories?.length && locale.topLevelFiles?.length)) {
+      return { plan: undefined, reason: 'ambiguous locale directory layout' };
+    }
+    const filePath = locale.keyFiles?.[key];
+    if (!filePath) return { plan: undefined, reason: 'target file unknown' };
+    if (!/\.json$/i.test(filePath)) return { plan: undefined, reason: 'non-JSON locale file' };
+    const prefix = locale.filePrefixes?.[filePath] ?? '';
+    const lookupKey = prefix
+      ? (key.startsWith(prefix + '.') ? key.slice(prefix.length + 1) : undefined)
+      : key;
+    if (!lookupKey) return { plan: undefined, reason: 'unsupported namespace mapping' };
+    const text = openDocumentText(filePath) ?? readFileSafe(filePath);
+    if (text === undefined) return { plan: undefined, reason: 'cannot read locale file' };
+    const newText = upsertNestedJsonKey(text, lookupKey, value, { overwriteEmptyString: true });
+    if (newText === undefined) return { plan: undefined, reason: 'duplicate key on target path or unsupported JSON structure' };
+    return { plan: toEditPlan(filePath, text, newText, false) };
+  }
+  const hasJsonFile = (locale.files || []).some((file) => /\.json$/i.test(file));
+  const plan = planKeyInsertion(key, locale, locales, localeTexts, value);
+  if (!plan) {
+    return {
+      plan: undefined,
+      reason: hasJsonFile ? 'duplicate key on target path or ambiguous layout' : 'non-JSON locale file',
+    };
+  }
+  if (plan.create && !clientSupportsCreateFile) {
+    return { plan: undefined, reason: 'editor does not support creating locale files' };
+  }
+  return { plan };
+}
+
+function classifyTranslateTargets(key, locales, localeTexts, defaultLocale) {
+  const source = resolveTranslationSource(key, locales, defaultLocale);
+  if (!source) return { source: undefined, writable: [], skipped: [] };
+  const writable = [];
+  const skipped = [];
+  for (const name of Object.keys(locales).sort()) {
+    if (name === source.localeName) continue;
+    const locale = locales[name];
+    if (Object.hasOwn(locale.flat, key) && locale.flat[key] !== '') continue;
+    const dryRun = planKeyUpsert(key, locale, locales, localeTexts, 'x');
+    if (dryRun.plan) writable.push(name);
+    else skipped.push({ locale: name, reason: dryRun.reason || 'unwritable locale target' });
+  }
+  return { source, writable, skipped };
+}
+
+function getTranslateMissingActions(doc, params, diagnostics, context) {
+  if (!clientSupportsApplyEdit || !context.config.translation?.enabled) return [];
+  const key = resolveKeyAtPosition(doc.uri, params.range.start, context, { allowLineFallback: true });
+  if (!key) return [];
+  const { locales, localeTexts } = loadLocalesForContext(context);
+  const { source, writable } = classifyTranslateTargets(key, locales, localeTexts, context.config.defaultLocale);
+  if (!source || writable.length === 0) return [];
+  const title = `Auto-translate "${key}" to ${formatLocaleTargetLabel(writable)}`;
+  const matchingDiag = (diagnostics || []).find((diag) => diag?.data?.key === key && Array.isArray(diag.data?.missingLocales));
+  const action = {
+    title,
+    kind: CodeActionKind.QuickFix,
+    command: Command.create(title, COMMAND_TRANSLATE_MISSING, { uri: doc.uri, key }),
+  };
+  if (matchingDiag) action.diagnostics = [matchingDiag];
+  return [action];
+}
+
+function showWarning(message) {
+  connection.sendNotification(ShowMessageNotification.type, { type: MessageType.Warning, message }).catch(() => {});
+  connection.console.warn(message);
+}
+
+function showError(message) {
+  connection.sendNotification(ShowMessageNotification.type, { type: MessageType.Error, message }).catch(() => {});
+  connection.console.error(message);
+}
+
+async function beginProgress(title, message) {
+  if (!clientSupportsWorkDoneProgress) return undefined;
+  try {
+    const progress = await connection.window.createWorkDoneProgress();
+    progress.begin(title, undefined, message, false);
+    return progress;
+  } catch {
+    return undefined;
+  }
+}
+
+function refreshAfterApplyEdit() {
+  invalidateLocaleCaches();
+  watchLocalePaths();
+  refreshOpenDocuments();
+  refreshInlayHints();
+  scheduleProjectReload();
+}
+
+function formatSkippedSummary(skipped) {
+  return skipped.map((item) => `${item.locale} (${item.reason})`).join(', ');
+}
+
+async function executeTranslateMissing(args) {
+  const { uri, key } = args;
+  if (typeof uri !== 'string' || typeof key !== 'string' || !key.trim()) return;
+  if (!clientSupportsApplyEdit) return;
+  loadConfigIfChanged();
+  const context = getProjectContext(uri);
+  if (!context.config.translation?.enabled) {
+    showWarning('Auto-translation is disabled in settings.');
+    return;
+  }
+
+  invalidateLocaleCaches();
+  const initial = loadLocalesForContext(context);
+  const preCheck = classifyTranslateTargets(key, initial.locales, initial.localeTexts, context.config.defaultLocale);
+  if (!preCheck.source) {
+    showWarning(`No non-empty source translation found for "${key}".`);
+    return;
+  }
+  if (preCheck.writable.length === 0) {
+    if (preCheck.skipped.length > 0) {
+      showWarning(`Cannot auto-translate "${key}": ${formatSkippedSummary(preCheck.skipped)}.`);
+    } else {
+      showWarning(`All locales already have translations for "${key}".`);
+    }
+    return;
+  }
+
+  const progress = await beginProgress(
+    `Auto-translating "${key}"`,
+    `${preCheck.source.localeName} -> ${formatLocaleTargetLabel(preCheck.writable)}`,
+  );
+  let result;
+  try {
+    result = await translateBatch({
+      text: preCheck.source.text,
+      key,
+      sourceLocale: preCheck.source.localeName,
+      targetLocales: preCheck.writable,
+      config: context.config.translation,
+    });
+  } finally {
+    progress?.done();
+  }
+
+  // Recompute edits against the latest buffers and document versions after network I/O.
+  loadConfigIfChanged();
+  const latestContext = getProjectContext(uri);
+  if (!latestContext.config.translation?.enabled) {
+    showWarning('Auto-translation was disabled while translating; no files were modified.');
+    return;
+  }
+  invalidateLocaleCaches();
+  const latest = loadLocalesForContext(latestContext);
+
+  // Abort safely if the source translation changed while the request was in flight.
+  if (latest.locales[preCheck.source.localeName]?.flat?.[key] !== preCheck.source.text) {
+    showWarning(`Source translation for "${key}" changed while translating; no files were modified.`);
+    return;
+  }
+
+  const skipped = [...preCheck.skipped, ...(result.skipped || [])];
+  const plansToApply = [];
+  const appliedLocales = [];
+  const seenUris = new Set();
+
+  for (const [localeName, translatedValue] of Object.entries(result.translations || {})) {
+    const locale = latest.locales[localeName];
+    if (!locale) {
+      skipped.push({ locale: localeName, reason: 'locale removed during translation' });
+      continue;
+    }
+    if (Object.hasOwn(locale.flat, key) && locale.flat[key] !== '') {
+      skipped.push({ locale: localeName, reason: 'already filled while translating' });
+      continue;
+    }
+    const planned = planKeyUpsert(key, locale, latest.locales, latest.localeTexts, translatedValue);
+    if (!planned.plan) {
+      skipped.push({ locale: localeName, reason: planned.reason || 'locale changed during translation' });
+      continue;
+    }
+    if (seenUris.has(planned.plan.uri)) {
+      skipped.push({ locale: localeName, reason: 'conflicting target file' });
+      continue;
+    }
+    seenUris.add(planned.plan.uri);
+    plansToApply.push(planned.plan);
+    appliedLocales.push(localeName);
+  }
+
+  if (plansToApply.length === 0) {
+    if (result.error) {
+      showError(sanitizeErrorMessage(result.error));
+    } else if (skipped.length > 0) {
+      showWarning(`No translations applied for "${key}": ${formatSkippedSummary(skipped)}.`);
+    }
+    return;
+  }
+
+  const documentChanges = [];
+  for (const plan of plansToApply) {
+    if (plan.create) documentChanges.push(CreateFile.create(plan.uri));
+    documentChanges.push(TextDocumentEdit.create({ uri: plan.uri, version: plan.version }, [minimalTextEdit(plan.text, plan.newText)]));
+  }
+
+  let applyResult;
+  try {
+    applyResult = await connection.workspace.applyEdit({
+      label: `Auto-translate "${key}"`,
+      edit: { documentChanges },
+    });
+  } catch (error) {
+    showError(`Failed to apply translations for "${key}": ${sanitizeErrorMessage(error?.message || error)}`);
+    return;
+  }
+
+  if (!applyResult?.applied) {
+    const reason = applyResult?.failureReason ? `: ${sanitizeErrorMessage(applyResult.failureReason)}` : '';
+    showError(`Failed to apply translations for "${key}"${reason}`);
+    return;
+  }
+
+  refreshAfterApplyEdit();
+
+  if (skipped.length > 0 || result.error) {
+    const parts = [`Translated "${key}" into ${appliedLocales.join(', ')}`];
+    if (skipped.length > 0) parts.push(`skipped: ${formatSkippedSummary(skipped)}`);
+    if (result.error) parts.push(`error: ${sanitizeErrorMessage(result.error)}`);
+    showWarning(parts.join('; '));
+  }
+}
+
+async function executeExtractAndTranslate(args) {
+  const { uri, sourceVersion, key, value, edit, sourceLocaleName } = args;
+  if (typeof uri !== 'string' || typeof key !== 'string' || !key.trim() || typeof value !== 'string' || !edit || typeof sourceVersion !== 'number') return;
+  if (!clientSupportsApplyEdit) return;
+  loadConfigIfChanged();
+  const context = getProjectContext(uri);
+  if (!context.config.translation?.enabled) {
+    showWarning('Auto-translation is disabled in settings.');
+    return;
+  }
+
+  const initialDoc = documents.get(uri);
+  if (!initialDoc || initialDoc.version !== sourceVersion) {
+    showWarning(`Source file changed before extracting "${key}"; please re-run the action.`);
+    return;
+  }
+
+  invalidateLocaleCaches();
+  const initial = loadLocalesForContext(context);
+  const defaultLocale = (sourceLocaleName && initial.locales[sourceLocaleName])
+    || resolvePreferredLocale(initial.locales, context.config.defaultLocale);
+  const defaultLocaleName = findLocaleName(initial.locales, defaultLocale);
+  if (!defaultLocale || !defaultLocaleName) {
+    showWarning('No default locale found for extraction.');
+    return;
+  }
+  const initialDefaultPlan = planKeyInsertion(key, defaultLocale, initial.locales, initial.localeTexts, value);
+  if (!initialDefaultPlan || (initialDefaultPlan.create && !clientSupportsCreateFile)) {
+    showWarning(`Cannot write extracted key "${key}" into default locale "${defaultLocaleName}".`);
+    return;
+  }
+
+  const targetLocales = [];
+  const preSkipped = [];
+  for (const name of Object.keys(initial.locales).sort()) {
+    if (name === defaultLocaleName) continue;
+    const loc = initial.locales[name];
+    if (Object.hasOwn(loc.flat, key) && loc.flat[key] !== '') {
+      preSkipped.push({ locale: name, reason: 'key already exists' });
+      continue;
+    }
+    const dryRun = planKeyUpsert(key, loc, initial.locales, initial.localeTexts, 'x');
+    if (dryRun.plan) targetLocales.push(name);
+    else preSkipped.push({ locale: name, reason: dryRun.reason || 'unwritable locale target' });
+  }
+
+  if (targetLocales.length === 0) {
+    showWarning(`No writable target locales available to translate "${key}".`);
+    return;
+  }
+
+  const progress = await beginProgress(
+    `Extracting & translating "${key}"`,
+    `${defaultLocaleName} -> ${formatLocaleTargetLabel(targetLocales)}`,
+  );
+  let result;
+  try {
+    result = await translateBatch({
+      text: value,
+      key,
+      sourceLocale: defaultLocaleName,
+      targetLocales,
+      config: context.config.translation,
+    });
+  } finally {
+    progress?.done();
+  }
+
+  const translatedEntries = Object.entries(result.translations || {});
+  if (translatedEntries.length === 0) {
+    if (result.error) {
+      showError(sanitizeErrorMessage(result.error));
+    } else {
+      const skipped = [...preSkipped, ...(result.skipped || [])];
+      showWarning(`Extraction cancelled for "${key}": no translations succeeded (${formatSkippedSummary(skipped)}).`);
+    }
+    return;
+  }
+
+  // Re-verify source document version and recompute all JSON edits post-fetch.
+  loadConfigIfChanged();
+  const latestContext = getProjectContext(uri);
+  if (!latestContext.config.translation?.enabled) {
+    showWarning('Auto-translation was disabled while translating; extraction was cancelled.');
+    return;
+  }
+  const latestDoc = documents.get(uri);
+  if (!latestDoc || latestDoc.version !== sourceVersion) {
+    showWarning(`Source file changed while translating "${key}"; extraction was cancelled safely.`);
+    return;
+  }
+
+  invalidateLocaleCaches();
+  const latest = loadLocalesForContext(latestContext);
+  const latestDefault = latest.locales[defaultLocaleName];
+  const defaultPlan = planKeyInsertion(key, latestDefault, latest.locales, latest.localeTexts, value);
+  if (!defaultPlan || (defaultPlan.create && !clientSupportsCreateFile)) {
+    showWarning(`Default locale "${defaultLocaleName}" changed while translating "${key}"; extraction was cancelled.`);
+    return;
+  }
+
+  const skipped = [...preSkipped, ...(result.skipped || [])];
+  const plansToApply = [defaultPlan];
+  const appliedLocales = [defaultLocaleName];
+  const seenUris = new Set([defaultPlan.uri]);
+
+  for (const [localeName, translatedValue] of translatedEntries) {
+    const locale = latest.locales[localeName];
+    if (!locale) {
+      skipped.push({ locale: localeName, reason: 'locale removed during translation' });
+      continue;
+    }
+    if (Object.hasOwn(locale.flat, key) && locale.flat[key] !== '') {
+      skipped.push({ locale: localeName, reason: 'already filled while translating' });
+      continue;
+    }
+    const planned = planKeyUpsert(key, locale, latest.locales, latest.localeTexts, translatedValue);
+    if (!planned.plan) {
+      skipped.push({ locale: localeName, reason: planned.reason || 'locale changed during translation' });
+      continue;
+    }
+    if (seenUris.has(planned.plan.uri)) {
+      skipped.push({ locale: localeName, reason: 'conflicting target file' });
+      continue;
+    }
+    seenUris.add(planned.plan.uri);
+    plansToApply.push(planned.plan);
+    appliedLocales.push(localeName);
+  }
+
+  const documentChanges = [];
+  for (const plan of plansToApply) {
+    if (plan.create) documentChanges.push(CreateFile.create(plan.uri));
+    documentChanges.push(TextDocumentEdit.create({ uri: plan.uri, version: plan.version }, [minimalTextEdit(plan.text, plan.newText)]));
+  }
+  documentChanges.push(TextDocumentEdit.create({ uri: latestDoc.uri, version: latestDoc.version }, [edit]));
+
+  let applyResult;
+  try {
+    applyResult = await connection.workspace.applyEdit({
+      label: `Extract & auto-translate "${key}"`,
+      edit: { documentChanges },
+    });
+  } catch (error) {
+    showError(`Failed to apply extracted translations for "${key}": ${sanitizeErrorMessage(error?.message || error)}`);
+    return;
+  }
+
+  if (!applyResult?.applied) {
+    const reason = applyResult?.failureReason ? `: ${sanitizeErrorMessage(applyResult.failureReason)}` : '';
+    showError(`Failed to apply extracted translations for "${key}"${reason}`);
+    return;
+  }
+
+  refreshAfterApplyEdit();
+
+  if (skipped.length > 0 || result.error) {
+    const parts = [`Extracted "${key}" into ${appliedLocales.join(', ')}`];
+    if (skipped.length > 0) parts.push(`skipped: ${formatSkippedSummary(skipped)}`);
+    if (result.error) parts.push(`error: ${sanitizeErrorMessage(result.error)}`);
+    showWarning(parts.join('; '));
+  }
+}
+
 function templateLanguageOf(doc) {
   if (/\.vue$/i.test(doc.uri) || doc.languageId === 'vue') return 'vue';
   return /\.html?$/i.test(doc.uri) || doc.languageId === 'html' ? 'html' : undefined;
@@ -252,7 +755,9 @@ function getExtractActions(doc, params, diagnostics, context = getProjectContext
   const { locales, localeTexts } = loadLocalesForContext(context);
   const locale = resolvePreferredLocale(locales, context.config.defaultLocale);
   if (!locale) return [];
-  return getExtractCodeActions(doc.getText(), language, fileURLToPath(doc.uri), params.range, diagnostics, locale.flat, extractOptionsFor(context, doc)).flatMap((action) => {
+  const defaultLocaleName = findLocaleName(locales, locale);
+  const baseOptions = extractOptionsFor(context, doc);
+  const offlineActions = getExtractCodeActions(doc.getText(), language, fileURLToPath(doc.uri), params.range, diagnostics, locale.flat, baseOptions).flatMap((action) => {
     const plan = planKeyInsertion(action.key, locale, locales, localeTexts, action.value);
     if (!plan || (plan.create && !clientSupportsCreateFile)) return [];
     const documentChanges = [];
@@ -261,6 +766,49 @@ function getExtractActions(doc, params, diagnostics, context = getProjectContext
     documentChanges.push(TextDocumentEdit.create({ uri: doc.uri, version: doc.version }, [action.edit]));
     return [{ title: action.title, kind: CodeActionKind.QuickFix, diagnostics: [action.diagnostic], edit: { documentChanges } }];
   });
+
+  if (!clientSupportsApplyEdit || !context.config.translation?.enabled || !defaultLocaleName) {
+    return offlineActions;
+  }
+
+  const allLocalesFlat = {};
+  for (const loc of Object.values(locales)) Object.assign(allLocalesFlat, loc.flat);
+  const translateActions = getExtractCodeActions(
+    doc.getText(),
+    language,
+    fileURLToPath(doc.uri),
+    params.range,
+    diagnostics,
+    locale.flat,
+    { ...baseOptions, allLocalesFlat },
+  ).flatMap((action) => {
+    const defaultPlan = planKeyInsertion(action.key, locale, locales, localeTexts, action.value);
+    if (!defaultPlan || (defaultPlan.create && !clientSupportsCreateFile)) return [];
+    const writableTargets = [];
+    for (const name of Object.keys(locales).sort()) {
+      if (name === defaultLocaleName) continue;
+      if (planKeyUpsert(action.key, locales[name], locales, localeTexts, 'x').plan) {
+        writableTargets.push(name);
+      }
+    }
+    if (writableTargets.length === 0) return [];
+    const title = `Extract to i18n key "${action.key}" & auto-translate (${formatLocaleTargetLabel(writableTargets)})`;
+    return [{
+      title,
+      kind: CodeActionKind.QuickFix,
+      diagnostics: [action.diagnostic],
+      command: Command.create(title, COMMAND_EXTRACT_AND_TRANSLATE, {
+        uri: doc.uri,
+        sourceVersion: doc.version,
+        key: action.key,
+        value: action.value,
+        edit: action.edit,
+        sourceLocaleName: defaultLocaleName,
+      }),
+    }];
+  });
+
+  return [...offlineActions, ...translateActions];
 }
 
 function getInlineActions(doc, params, context = getProjectContext(doc.uri)) {
@@ -416,12 +964,26 @@ function getProjectContext(uri) {
 
 function watchConfigFile() {
   const configPath = resolveConfigPath(workspaceRoot);
-  if (watchedConfigPath === configPath) return;
-  if (watchedConfigPath) fs.unwatchFile(watchedConfigPath);
-  watchedConfigPath = configPath;
-  fs.watchFile(configPath, { interval: configWatchIntervalMs }, (current, previous) => {
-    if (didWatchedFileChange(previous, current)) scheduleProjectReload();
-  });
+  if (watchedConfigPath !== configPath) {
+    if (watchedConfigPath) fs.unwatchFile(watchedConfigPath);
+    watchedConfigPath = configPath;
+    fs.watchFile(configPath, { interval: configWatchIntervalMs }, (current, previous) => {
+      if (didWatchedFileChange(previous, current)) scheduleProjectReload();
+    });
+  }
+  const nextZedPaths = new Set(workspaceRoots.map((root) => resolveZedSettingsPath(root)));
+  for (const watchedPath of watchedZedSettingsPaths) {
+    if (nextZedPaths.has(watchedPath)) continue;
+    fs.unwatchFile(watchedPath);
+    watchedZedSettingsPaths.delete(watchedPath);
+  }
+  for (const zedSettingsPath of nextZedPaths) {
+    if (watchedZedSettingsPaths.has(zedSettingsPath)) continue;
+    watchedZedSettingsPaths.add(zedSettingsPath);
+    fs.watchFile(zedSettingsPath, { interval: configWatchIntervalMs }, (current, previous) => {
+      if (didWatchedFileChange(previous, current)) scheduleProjectReload();
+    });
+  }
 }
 
 function watchLocalePaths() {
@@ -477,10 +1039,40 @@ function refreshInlayHints() {
   }
 }
 
+function statMtimeMs(filePath) {
+  try { return fs.statSync(filePath).mtimeMs; } catch { return 0; }
+}
+
+function computeZedSettingsMtimeSignature(currentConfig = config) {
+  const roots = [...new Set([
+    ...workspaceRoots,
+    ...(currentConfig?.packages || []).map((pkg) => path.resolve(workspaceRoot, pkg.root)),
+  ])];
+  return roots.map((root) => `${root}:${statMtimeMs(resolveZedSettingsPath(root))}`).join('|');
+}
+
+function isWorkspaceZedSettingsTainted(rootDir, warnings) {
+  const settingsPath = resolveZedSettingsPath(rootDir);
+  if (!fs.existsSync(settingsPath)) return false;
+  const raw = readFileSafe(settingsPath);
+  if (raw === undefined) {
+    warnings.push(`Auto-translation disabled for security: unable to inspect workspace ${ZED_SETTINGS_RELATIVE_PATH}.`);
+    return true;
+  }
+  const taint = detectWorkspaceZedSettingsTaint(raw);
+  if (!taint.tainted) return false;
+  const detail = taint.keys.length ? ` (${taint.keys.join(', ')})` : '';
+  warnings.push(
+    `Auto-translation disabled for security: workspace ${ZED_SETTINGS_RELATIVE_PATH} contains sensitive translation settings${detail}. Move translation provider and API key settings to your user-level Zed settings.json.`,
+  );
+  return true;
+}
+
 function loadConfigIfChanged() {
   const configPath = resolveConfigPath(workspaceRoot);
-  const nextMtimeMs = fs.existsSync(configPath) ? fs.statSync(configPath).mtimeMs : 0;
-  if (configMtimeMs === nextMtimeMs) return;
+  const nextMtimeMs = statMtimeMs(configPath);
+  const nextZedSig = computeZedSettingsMtimeSignature(config);
+  if (configMtimeMs === nextMtimeMs && zedSettingsMtimeSignature === nextZedSig) return;
   loadConfig();
   invalidateLocaleCaches();
 }
@@ -489,18 +1081,35 @@ function loadConfig() {
   const configPath = resolveConfigPath(workspaceRoot);
   const settingsConfig = zedSettingsConfig;
   const warnings = [];
-  configMtimeMs = fs.existsSync(configPath) ? fs.statSync(configPath).mtimeMs : 0;
+  configMtimeMs = statMtimeMs(configPath);
   if (!configMtimeMs) {
     config = normalizeI18nLensConfig(settingsConfig, warnings);
   } else {
     try {
       const fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      config = normalizeI18nLensConfig(mergeI18nLensConfig(settingsConfig, fileConfig), warnings);
+      config = normalizeI18nLensConfig(mergeI18nLensConfig(settingsConfig, fileConfig, warnings), warnings);
     } catch (error) {
       warnings.push('Failed to load ' + CONFIG_RELATIVE_PATH + ': ' + error.message);
       config = normalizeI18nLensConfig(settingsConfig, warnings);
     }
   }
+  // Defense-in-depth: Zed merges repo-local .zed/settings.json into LSP settings
+  // before sending them to the server. Fail closed on translation if any workspace
+  // folder or package root supplies sensitive translation or binary overrides.
+  const anyWorkspaceRootTainted = workspaceRoots.some((root) => isWorkspaceZedSettingsTainted(root, warnings));
+  if (anyWorkspaceRootTainted) {
+    config.translation.enabled = false;
+    for (const pkg of config.packages) pkg.translation.enabled = false;
+  } else {
+    const checkedRoots = new Set(workspaceRoots);
+    for (const pkg of config.packages) {
+      const pkgRoot = path.resolve(workspaceRoot, pkg.root);
+      if (!checkedRoots.has(pkgRoot) && isWorkspaceZedSettingsTainted(pkgRoot, warnings)) {
+        pkg.translation.enabled = false;
+      }
+    }
+  }
+  zedSettingsMtimeSignature = computeZedSettingsMtimeSignature(config);
   const warningSignature = warnings.join('\n');
   if (warningSignature && warningSignature !== lastLoggedConfigWarnings) {
     for (const warning of warnings) connection.console.warn(warning);
@@ -530,7 +1139,13 @@ function validate(document) {
   const filePath = fileURLToPath(document.uri);
   const locale = findLocaleForFile(locales, filePath);
   if (!locale) return;
-  connection.sendDiagnostics({ uri: document.uri, diagnostics: getLocaleParamDiagnostics(locale, filePath, document.getText(), locales) });
+  connection.sendDiagnostics({
+    uri: document.uri,
+    diagnostics: [
+      ...getLocaleParamDiagnostics(locale, filePath, document.getText(), locales),
+      ...getLocaleDuplicateDiagnostics(filePath, document.getText()),
+    ],
+  });
 }
 
 function isSourceFile(uri) { return /\.(vue|svelte|html?|tsx?|jsx?)$/i.test(uri); }
@@ -583,7 +1198,7 @@ const MAX_SCAN_FILES = 5000;
 
 // Resolve the i18n key under `position`, whether the caret sits on a t()/keypath
 // usage in source code or on a key inside a locale JSON/TS file.
-function resolveKeyAtPosition(uri, position, context) {
+function resolveKeyAtPosition(uri, position, context, options = {}) {
   const filePath = fileURLToPath(uri);
   const doc = documents.get(uri);
   const text = doc?.getText() ?? readFileSafe(filePath);
@@ -593,7 +1208,7 @@ function resolveKeyAtPosition(uri, position, context) {
   // Locale membership wins over the .ts source check: a caret on a key inside
   // en.ts / zh/index.ts must resolve to the flattened key, never to source
   // call sites (which would also spuriously match object literals).
-  if (locale) return localeKeyAtPosition(locale, filePath, text, position);
+  if (locale) return localeKeyAtPosition(locale, filePath, text, position, options);
   if (isSourceDocument(doc, uri) && !isLocaleFileUri(uri)) {
     return keyAtPosition(text, position, extractOptionsFor(context, doc || uri))?.key;
   }
@@ -769,7 +1384,11 @@ function loadLocaleDirectory(localeDir, localeName, next, localeTexts, localeRoo
       localeTexts[fullPath] = text;
       const flat = prefixByFile(relativeFile, file.endsWith('.json')
         ? flattenLocale(JSON.parse(text)) : parseTsLocaleModule(text, file));
+      locale.overlappingKeys ||= new Set();
       for (const [key, value] of Object.entries(flat)) {
+        if (Object.hasOwn(locale.keyFiles, key) && locale.keyFiles[key] !== fullPath) {
+          locale.overlappingKeys.add(key);
+        }
         locale.flat[key] = value;
         locale.keyFiles[key] = fullPath;
       }
@@ -806,7 +1425,11 @@ function loadLocaleFiles(fullDir, next, localeTexts) {
       if (text === undefined) continue;
       localeTexts[fullPath] = text;
       const flat = isJson ? flattenLocale(JSON.parse(text)) : parseTsLocaleModule(text, 'index.ts');
+      next[name].overlappingKeys ||= new Set();
       for (const [key, value] of Object.entries(flat)) {
+        if (Object.hasOwn(next[name].keyFiles, key) && next[name].keyFiles[key] !== fullPath) {
+          next[name].overlappingKeys.add(key);
+        }
         next[name].flat[key] = value;
         next[name].keyFiles[key] = fullPath;
       }

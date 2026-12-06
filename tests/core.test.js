@@ -509,6 +509,18 @@ test('inlay hints only return items whose key starts inside requested range', ()
 });
 
 
+const DEFAULT_TRANSLATION = {
+  enabled: false,
+  provider: 'openai',
+  baseUrl: 'https://api.openai.com/v1',
+  model: 'gpt-4o-mini',
+  apiKey: '',
+  apiKeyEnv: '',
+  timeoutMs: 15000,
+  concurrency: 3,
+  localeMap: {},
+};
+
 test('normalizeI18nLensConfig returns defaults when config is empty', () => {
   assert.deepEqual(normalizeI18nLensConfig({}), {
     defaultLocale: 'zh-CN',
@@ -516,6 +528,7 @@ test('normalizeI18nLensConfig returns defaults when config is empty', () => {
     inlayHints: { enabled: true, maxLength: 24 },
     rawTextDiagnostics: false,
     detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
+    translation: DEFAULT_TRANSLATION,
     packages: [],
   });
 });
@@ -530,6 +543,7 @@ test('mergeI18nLensConfig combines Zed settings with project config', () => {
     localeDirs: ['src/i18n'],
     inlayHints: { enabled: false, maxLength: 32 },
     detection: {},
+    translation: {},
     packages: undefined,
   });
 });
@@ -545,6 +559,7 @@ test('normalizeI18nLensConfig accepts project overrides', () => {
     inlayHints: { enabled: false, maxLength: 12 },
     rawTextDiagnostics: false,
     detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
+    translation: DEFAULT_TRANSLATION,
     packages: [],
   });
 });
@@ -560,6 +575,7 @@ test('normalizeI18nLensConfig ignores invalid values safely', () => {
     inlayHints: { enabled: true, maxLength: 24 },
     rawTextDiagnostics: false,
     detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
+    translation: DEFAULT_TRANSLATION,
     packages: [],
   });
 });
@@ -620,9 +636,10 @@ test('normalizeI18nLensConfig accepts monorepo package overrides and inherits de
     inlayHints: { enabled: true, maxLength: 18 },
     rawTextDiagnostics: false,
     detection: { functions: [], keyMatchReg: [], includeBuiltins: true },
+    translation: DEFAULT_TRANSLATION,
     packages: [
-      { root: 'apps/web', defaultLocale: 'zh-CN', localeDirs: ['src/locales'], inlayHints: { enabled: true, maxLength: 18 }, rawTextDiagnostics: false, detection: { functions: [], keyMatchReg: [], includeBuiltins: true } },
-      { root: 'packages/admin', defaultLocale: 'en-US', localeDirs: ['shared/locales'], inlayHints: { enabled: false, maxLength: 18 }, rawTextDiagnostics: false, detection: { functions: [], keyMatchReg: [], includeBuiltins: true } },
+      { root: 'apps/web', defaultLocale: 'zh-CN', localeDirs: ['src/locales'], inlayHints: { enabled: true, maxLength: 18 }, rawTextDiagnostics: false, detection: { functions: [], keyMatchReg: [], includeBuiltins: true }, translation: DEFAULT_TRANSLATION },
+      { root: 'packages/admin', defaultLocale: 'en-US', localeDirs: ['shared/locales'], inlayHints: { enabled: false, maxLength: 18 }, rawTextDiagnostics: false, detection: { functions: [], keyMatchReg: [], includeBuiltins: true }, translation: DEFAULT_TRANSLATION },
     ],
   });
 });
